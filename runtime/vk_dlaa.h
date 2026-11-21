@@ -56,6 +56,10 @@ unsigned vk_dlaa_alpha_dests(int blend_class);
 // The masks the type sources of a draw type (FSRM_DRAW_*) name, for the masks the FSR context takes. A draw of that type
 // goes into vk_dlaa_alpha_dests(its blend kind) & vk_dlaa_draw_dests(its type).
 unsigned vk_dlaa_draw_dests(int draw_type);
+// The masks the draw-group allowlists (fsr_mask_group.c) send a draw with these shaders to, for the masks the FSR context
+// takes; added to vk_dlaa_alpha_dests of the draw's blend kind.
+struct GfxShader;
+unsigned vk_dlaa_group_dests(const struct GfxShader *vs, const struct GfxShader *fs);
 unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[2], VkImageView depth, VkFormat depth_fmt, uint32_t w,
                              uint32_t h);
 // The additive light replay (method 4, fsr_mask.h FSRM_ADDITIVE_LIGHT): the additive draws are listed again during the

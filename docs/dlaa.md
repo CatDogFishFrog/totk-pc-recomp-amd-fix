@@ -15,6 +15,7 @@ render resolution.
 | `runtime/vk_dlaa.c` | The DLAA/upscaling stage shared by DLSS and FSR: finds the scene's images, applies scene jitter, runs `evaluate`, and selects the Mipmap bias (`dlss_mode`). |
 | `runtime/vk_ffx.c`, `vk_ffx.h` | The FSR backend (Windows only): loads the AMD DLLs, creates the context, dispatches. |
 | `runtime/ffx_api_min.h` | Hand-copied descriptor layouts and constants of the FSR SDK 2.4.0 ffx-api (no SDK code is compiled in). |
+| `runtime/fsr_mask_group.c`, `runtime/fsr_mask_resid.c`, `runtime/shaders/dlaa_resid.comp` | Mask sources of Methods 5 and 6 (draw groups, temporal residual); the table and the `PROVIDERS` array of `fsr_mask.c` join them to the menu. |
 | `runtime/resolution.c` | Output and nominal scene sizes (`res_sizes`), and the Mipmap bias formulas (`res_dlss_lod_bias`, `res_fsr_lod_bias`). |
 | `runtime/vk_device.c` | Enables the device extensions and features FSR needs; logs them (`fsr_feature_log`). |
 | `runtime/vk_texture.c` | Adds the Mipmap bias to the material samplers (`vk_sampler_dlss_bias`, `make_sampler`). |
@@ -202,11 +203,81 @@ across translator versions (it is of the translated SPIR-V). Plain additive draw
 shafts, which the source cannot tell from sparks: the list sources exist so that one group is tested alone. Limits: only
 Reactive is fed (no T&C source); a draw with depth writes, no depth test, feedback or storage resources is not replayed.
 
+### Method 5: draw groups and an allowlist
+
+A group is every draw whose vertex and fragment shaders have given SPIR-V hashes (FNV-1a 64 over the SPIR-V bytes). These
+are the values `TOTK_DUMP` writes in `passes.txt` as `vs <hash> fs <hash>`, so a signature found in a dump goes into a
+list as it is. The code is `runtime/fsr_mask_group.c`.
+
+| Source (setting) | Mask | List | Default |
+| --- | --- | --- | --- |
+| `fsr_mask_r_draw_group` | Reactive | `fsr_draw_allow_r` | off |
+| `fsr_mask_tc_draw_group` | T&C | `fsr_draw_allow_tc` | off |
+
+A list entry is `fs`, `vs:fs`, `*:fs` or `vs:*` (hex, `0x` optional), separated by commas, semicolons or blanks. `*:*` is
+rejected because it would take every draw; an entry that is not a hash is logged and ignored; an empty list does nothing.
+The lists are `totk.ini` keys only; the menu has the two switches.
+
+A draw of a group goes through the alpha replay (`alpha_draw` in `vk_exec_draw.c`) into the image of the mask whose list
+names it. It must still qualify there: an alpha-blended or alpha-scaled additive blend, depth test without depth writes,
+no feedback or storage resources, a built pipeline. So a group adds to a mask beside the blanket alpha sources and does not
+widen what the replay can repeat; to leave only one confirmed group in the T&C mask, switch the `fsr_mask_tc_alpha_*`
+sources off. A draw of a type taken on request (Method 3) is taken only when the type source of that mask is on.
+`fsr_alpha = 0` turns the groups off too.
+
+The journal (`fsr_draw_log`) logs `fsr group: new signature ...` the first time a signature is seen (blend kind, depth
+state, target format, draw type and the replay's verdict), and every 600 frames a line per signature whose counts
+changed. The verdict is the same cause the `vk_exec: reactive mask draws` counters give. It sees only blended draws into
+the armed light target; opaque draws and plain additive blends are not in it.
+
+To find a signature: dump a scene with and without the effect, narrow the candidates in `passes.txt`, check them against the
+journal, put the hashes into the list of one source, look at the mask in the Debug view with no other source on, then
+restart the game and repeat.
+
+Not established: that a pair of hashes identifies a material. A hash can join different materials or split into many
+variants. The allowlist uses shader hashes only; texture slots, uniform blocks and render targets are not part of a
+signature.
+
+### Method 6: temporal residual after reprojection
+
+The pass `shaders/dlaa_resid.comp` (`runtime/fsr_mask_resid.c`) runs after the final motion vectors (camera plus object).
+It compares the luminance of this frame's light target with last frame's, taken where the vector says the surface was
+(with both frames' jitter), and writes how far this frame's value lies outside the range of last frame's 3x3 neighbourhood
+there, relative to the brighter of the two. The range, not one sample, takes the jitter and the resampling out of the
+result. The residual is then the value above the threshold `fsr_resid_threshold`, scaled to 0..1.
+
+Disocclusion edges are left out in two ways: a pixel whose previous position is outside the picture, and a pixel whose motion
+vector differs by more than `fsr_resid_edge` pixels from a neighbour two pixels away, get 0. The luminance history (R16F,
+two images per render size) is chained only when this frame follows the previous one and FSR is not resetting its history.
+
+| Source (setting) | Mask | Area | Strength (setting) | Default |
+| --- | --- | --- | --- | --- |
+| `fsr_mask_tc_resid_foliage` | T&C | the foliage class band (28..36, Method 1) | `fsr_mask_tc_resid_foliage_level` (25) | off |
+| `fsr_mask_tc_resid_class` | T&C | the band `fsr_resid_class_lo`..`fsr_resid_class_hi` (0..0, terrain) | `fsr_mask_tc_resid_class_level` (25) | off |
+| `fsr_mask_tc_resid_all` | T&C | the whole picture (risky) | `fsr_mask_tc_resid_all_level` (25) | off |
+| `fsr_resid_view` (diagnostic) | none: nothing reaches FSR | the unrestricted map | | off |
+
+The residual only adds to the T&C mask (the larger of the value the mask pass wrote and the residual times the level) and
+only while the FSR context takes the T&C input; it never feeds the Reactive mask. `fsr_resid_view` draws the unrestricted map
+in place of the T&C tile of the Debug view's inputs (Inputs mode, "T&C mask (input)" view). Suggested order: look at the
+map in controlled series (still camera, moving camera, a scene without animated effects), then limit it to a class, and
+only then turn a source on.
+
+Limits: the residual also comes from lighting changes, noise, disocclusion, wrong vectors and jitter, so it is a locator of
+instability and not a recogniser of materials. Without an area limit the T&C mask can come out almost full-screen.
+
+Not done: limiting the residual to a confirmed draw group or to the area of one pass. That needs a third coverage image
+beside the Reactive and T&C ones (the replay writes two now), and the T&C alpha image does not do, because it mixes a group
+with the blanket sources. Draws without a blend (a separate replay) and plain additive blends are not in the allowlist.
+
+The shader is new: `runtime/dlaa_resid_spv.h` is made by `python tools/build_shaders.py` (glslc and spirv-val needed), and
+`tools/build_game.py` refuses to build until it exists.
+
 ### Not implemented
 
-Sources that need a draw allowlist found by analysis (the lists of Method 4 are filled by hand), T&C sources for
-additive light, temporal-residual detection or reflection data flow are not implemented. Of the draw types, only the three of Method 3
-are replayed. No source detects animated textures or reflections.
+No source recognises animated textures or reflections by name, and reflection data flow is not tracked. Additive light
+feeds only Reactive, not T&C. The residual can be limited by G-buffer class or left unrestricted, but not yet restricted
+to a confirmed draw group or pass area. Of the draw types, only the three described in Method 3 are replayed.
 
 ## Rule: no stand-ins
 

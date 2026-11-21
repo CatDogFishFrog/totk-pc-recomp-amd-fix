@@ -21,9 +21,15 @@
 //     each: every draw of one of the two blend kinds, or only the draws whose fragment shader is on a list the player
 //     keeps for one kind of emitter (sparks and flames, electricity, magic, other). The signal's strength and threshold
 //     are parameters of the method (the FsrMaskParam rows under its sources), not of a source.
+//   Draw groups (fsr_mask_group.c): the replay of the alpha-blended draws, restricted to draws whose shaders are on an
+//     allowlist of shader hashes (one list per mask). Adds the group to the mask it names beside the blanket alpha sources.
+//   Residual (fsr_mask_resid.c): the per-pixel difference between this frame's light target and the previous one moved
+//     along the motion vectors; limited to a G-buffer class band (or, as an explicit experiment, the whole picture) it
+//     feeds the T&C mask.
 // Which pixels a source marks is a hypothesis to test in the Debug view of the Video tab, not a known property of the
 // game's materials: docs/dlaa.md, "What goes into each mask".
 #pragma once
+#include <stdint.h>
 #include "ui_text.h"
 
 #ifdef __cplusplus
@@ -31,7 +37,14 @@ extern "C" {
 #endif
 
 typedef enum { FSRM_REACTIVE, FSRM_TC, FSRM_TARGETS } FsrMaskTarget;
-typedef enum { FSRM_GBUFFER_CLASS, FSRM_ALPHA_REPLAY, FSRM_DRAW_TYPE, FSRM_ADDITIVE_LIGHT } FsrMaskMethod;
+typedef enum {
+    FSRM_GBUFFER_CLASS,
+    FSRM_ALPHA_REPLAY,
+    FSRM_DRAW_TYPE,
+    FSRM_ADDITIVE_LIGHT,
+    FSRM_DRAW_GROUP,   // fsr_mask_group.c: allowlisted draw groups, by shader hash
+    FSRM_RESIDUAL,     // fsr_mask_resid.c: temporal residual after reprojection
+} FsrMaskMethod;
 
 // G-buffer classes. The first three are the characters (they share the Character trails strength and the previous-frame
 // footprint, dlaa_mv.comp); the order is the shader's, which treats classes 0..2 as characters.
@@ -90,10 +103,27 @@ typedef struct {
     int min, max, step;        // the menu slider
 } FsrMaskParam;
 
-int fsrmask_source_count(void);
-const FsrMaskSource *fsrmask_source(int i);   // NULL past the last
 int fsrmask_param_count(void);
 const FsrMaskParam *fsrmask_param(int i);     // NULL past the last
+
+// A diagnostic switch of the same menu section: not a source (it marks no pixels of a mask), a test aid of one method.
+typedef struct {
+    const char *key;           // the on/off setting, with its TOTK_ prefix
+    UiTextId label, desc;
+} FsrMaskDiag;
+
+// The sources of all methods, each target's together (the table of fsr_mask.c first, then the tables of the methods that
+// live in their own files, in the order of the providers there). NULL past the last.
+int fsrmask_source_count(void);
+const FsrMaskSource *fsrmask_source(int i);   // NULL past the last
+int fsrmask_diag_count(void);
+const FsrMaskDiag *fsrmask_diag(int i);   // NULL past the last
+
+// The band of the G-buffer's green channel (0..255, inclusive) a class has, for the methods that read the classes
+// themselves (fsr_mask_resid.c). 0 for a class out of range.
+int fsrmask_class_band(FsrMaskClass c, int *lo, int *hi);
+// 1 when TOTK_FSR_ALPHA=0 turns every alpha replay source off (and so the draw groups, which are alpha replay too).
+int fsrmask_alpha_off(void);
 
 // What one frame's mask pass does. Filled by fsrmask_plan from the settings, for the upscaler in use and for the masks
 // its context takes.

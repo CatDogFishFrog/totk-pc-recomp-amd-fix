@@ -31,6 +31,8 @@
 #include "vk_rec.h"
 #include "dlaa_debug.h"   // TODO(debug-view)
 #include "fsr_mask.h"
+#include "fsr_mask_group.h"
+#include "fsr_mask_resid.h"
 #include "dlaa_mv_spv.h"
 #include "dlaa_view_spv.h"   // TODO(debug-view): made by tools/build_shaders.py from shaders/dlaa_view.comp
 
@@ -1058,8 +1060,10 @@ static int ended_at(const VkExec *ex) {
 int vk_dlaa_reactive_alpha(const VkExec *ex) {
     if (!fsr_backend() || !dl_active() || !D.armed || ended_at(ex)) return 0;
     if (!ex->color[0].image || ex->color[0].image != D.color.image || ex->depth.image != D.depth.image) return 0;
-    return ((fsrmask_alpha_dests(FSRM_ALPHA_BLEND) | fsrmask_alpha_dests(FSRM_ALPHA_ADD) | fsrmask_light_any()) &
-            masks_wanted()) != 0 || fsrmask_light_log();
+    if (fsrgroup_journal_on()) return 1;   // the draw journal looks at every blended draw
+    unsigned groups = fsrgroup_plan_dests(reactive_wanted(), tc_wanted());
+    return ((fsrmask_alpha_dests(FSRM_ALPHA_BLEND) | fsrmask_alpha_dests(FSRM_ALPHA_ADD) |
+             fsrmask_light_any() | groups) & masks_wanted()) != 0 || fsrmask_light_log();
 }
 
 // The masks (FSRM_DEST_* bits) a draw of this blend kind goes into: the sources that are on, for the masks the context takes.
@@ -1068,6 +1072,11 @@ unsigned vk_dlaa_alpha_dests(int blend_class) { return fsrmask_alpha_dests(blend
 // The masks (FSRM_DEST_* bits) an additive draw goes into for the light replay: the sources that take its blend kind
 // (FSRM_ADD_*) or list its fragment shader's hash, for the masks the context takes.
 unsigned vk_dlaa_light_dests(int kind, uint64_t fs_hash) { return fsrmask_light_dests(kind, fs_hash) & masks_wanted(); }
+
+// The masks the draw-group allowlists (fsr_mask_group.c) send a draw with these shaders to, for the masks the context takes.
+unsigned vk_dlaa_group_dests(const struct GfxShader *vs, const struct GfxShader *fs) {
+    return fsrgroup_dests(vs, fs) & masks_wanted();
+}
 
 // The masks the type sources of a draw type name (fsr_mask.h FSRM_DRAW_*), for the masks the context takes.
 unsigned vk_dlaa_draw_dests(int draw_type) { return fsrmask_draw_dests(draw_type) & masks_wanted(); }
@@ -1748,7 +1757,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     unsigned masks = 0;   // the masks mv_pass wrote (FSRM_DEST_* bits)
     FsrMaskPlan plan;
     fsrmask_plan(&plan, fsr, char_bias(), want_mask, tc_wanted());
-    if (no_mv || !mv_pass(ex, e, zv, jx, jy, &plan, &masks)) {
+    int mv_good = !no_mv && mv_pass(ex, e, zv, jx, jy, &plan, &masks);   // the vectors the residual pass follows
+    if (!mv_good) {
         VkClearColorValue zero = {{0, 0, 0, 0}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, e->mv, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
@@ -1758,6 +1768,19 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     VkImageView cv = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, t->level,
                                          t->base_layer, 1, 0);
     struct Snap *mk = D.mv_samp && want_mask ? mask_pass(cb, cv, w, h) : NULL;
+    // Method 6 (fsr_mask_resid.c): the temporal residual, after the final motion vectors; merged into the T&C image
+    VkImageView resid_map = VK_NULL_HANDLE;
+    if (fsr && mv_good) {
+        const VkExecTarget *gi = &D.ids;
+        int gi_ok = D.ids_ok && gi->image && gi->width == w && gi->height == h && !gi->is3d;
+        FsrResidFrame rf = {.cb = cb, .w = w, .h = h, .frame = D.evals + 1, .color = cv, .mv = e->mv_view,
+                            .ids = gi_ok ? vk_exec_target_view(gi->img, gi->format, VK_IMAGE_VIEW_TYPE_2D,
+                                                               VK_IMAGE_ASPECT_COLOR_BIT, gi->level, gi->base_layer, 1, 0)
+                                         : VK_NULL_HANDLE,
+                            .tc = e->tc, .tc_view = e->tc_view, .masks_in = masks, .take_tc = tc_wanted(),
+                            .jx = jx, .jy = jy, .reset = D.reset};
+        masks |= fsrresid_run(&rf, &resid_map);
+    }
     int timed = T.on > 0 && T.used[T.slot];   // mv_pass began this frame's slot
     if (timed) times_mark(cb, T_DL0);
     uint64_t c0 = timed ? kern_now_ns() : 0;
@@ -1824,6 +1847,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
                 VkImageView rv = masks & FSRM_DEST_REACTIVE ? e->mask_view : VK_NULL_HANDLE;
                 if (!vk_ffx_uses_reactive(fx)) rv = VK_NULL_HANDLE;   // the context does not take it: not supplied
                 VkImageView tv = masks & FSRM_DEST_TC && vk_ffx_uses_transparency(fx) ? e->tc_view : VK_NULL_HANDLE;
+                if (resid_map) tv = resid_map;   // the residual map view (TOTK_FSR_RESID_VIEW): shown in the T&C tile, not given to FSR
                 debug_inputs(cb, e, cv, zv, rv, tv,
                              dbg_a ? dm : DLAA_DEBUG_INPUTS, dc, dv, la, na,
                              cn, cf, inv, inf);
