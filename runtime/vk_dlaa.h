@@ -58,6 +58,12 @@ unsigned vk_dlaa_alpha_dests(int blend_class);
 unsigned vk_dlaa_draw_dests(int draw_type);
 unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[2], VkImageView depth, VkFormat depth_fmt, uint32_t w,
                              uint32_t h);
+// The additive light replay (method 4, fsr_mask.h FSRM_ADDITIVE_LIGHT): the additive draws are listed again during the
+// replay like the alpha ones, vk_dlaa_light_dests says which masks a draw of a blend kind (FSRM_ADD_*) and fragment shader
+// hash goes into (FSRM_DEST_* bits), and mv_pass records them with vk_lightobj_execute into one RGBA16F image cleared to
+// 0, which dlaa_mv.comp turns into Reactive values. Returns FSRM_DEST_REACTIVE when the image got draws, else 0.
+unsigned vk_dlaa_light_dests(int kind, uint64_t fs_hash);
+unsigned vk_lightobj_execute(VkExec *ex, VkImageView target, VkImageView depth, VkFormat depth_fmt, uint32_t w, uint32_t h);
 // nvn_api_core.c ov_memcpy, after a 64-byte copy on the game's thread: the camera jitter of 1.4.3 (vk_dlaa.c).
 void vk_dlaa_camera_copied(uint64_t lr, uint64_t dst, uint64_t off);
 void vk_dlaa_game_present(void);   // vk_backend.c, each of the game's presents, on its thread

@@ -15,6 +15,12 @@
 //     per type and per mask, each switched on to test that one type. A type source adds no coverage of its own: it lets
 //     the draws of its type that the blend kinds above qualify go into the mask it names (a draw goes into the masks
 //     both its blend kind and its type name), so it does nothing while no alpha source feeds that mask.
+//   Additive light replay (method 4): the draws that add light to the scene (plain additive, ONE over ONE, and the
+//     alpha-scaled kind) are recorded into an RGBA16F image that keeps the light they add; the shader turns the brightest
+//     channel into a Reactive value (tone-mapped, above a threshold, up to a strength). Which draws go in is a source
+//     each: every draw of one of the two blend kinds, or only the draws whose fragment shader is on a list the player
+//     keeps for one kind of emitter (sparks and flames, electricity, magic, other). The signal's strength and threshold
+//     are parameters of the method (the FsrMaskParam rows under its sources), not of a source.
 // Which pixels a source marks is a hypothesis to test in the Debug view of the Video tab, not a known property of the
 // game's materials: docs/dlaa.md, "What goes into each mask".
 #pragma once
@@ -25,7 +31,7 @@ extern "C" {
 #endif
 
 typedef enum { FSRM_REACTIVE, FSRM_TC, FSRM_TARGETS } FsrMaskTarget;
-typedef enum { FSRM_GBUFFER_CLASS, FSRM_ALPHA_REPLAY, FSRM_DRAW_TYPE } FsrMaskMethod;
+typedef enum { FSRM_GBUFFER_CLASS, FSRM_ALPHA_REPLAY, FSRM_DRAW_TYPE, FSRM_ADDITIVE_LIGHT } FsrMaskMethod;
 
 // G-buffer classes. The first three are the characters (they share the Character trails strength and the previous-frame
 // footprint, dlaa_mv.comp); the order is the shader's, which treats classes 0..2 as characters.
@@ -43,6 +49,21 @@ typedef enum { FSRM_ALPHA_BLEND, FSRM_ALPHA_ADD, FSRM_ALPHA_CLASSES } FsrMaskAlp
 typedef enum { FSRM_DRAW_LINE_LOOP, FSRM_DRAW_BYTE_INDEX, FSRM_DRAW_INDIRECT, FSRM_DRAW_TYPES } FsrMaskDraw;
 #define FSRM_DRAW_ORDINARY (-1)
 
+// The blend kinds of the additive light replay (vk_exec_draw.c light_blend_class): plain additive (source factor ONE,
+// destination ONE: the draw adds its colour as it is) and the alpha-scaled kind (SRC_ALPHA over ONE, which the alpha
+// replay also knows as FSRM_ALPHA_ADD; here the replay keeps the light the draw adds, not its alpha).
+typedef enum { FSRM_ADD_PLAIN, FSRM_ADD_ALPHA, FSRM_ADD_KINDS } FsrMaskAdditive;
+
+// The sources of the additive light replay (the `what` of an FSRM_ADDITIVE_LIGHT row). The first two take every draw of
+// a blend kind. The others take a draw of either kind only when its fragment shader's hash (fsrmask_spirv_hash, the
+// `fs` value of TOTK_DUMP_LOG) is on the list the row's select_key names, so that one emitter kind can be tested alone.
+typedef enum {
+    FSRM_LIGHT_PLAIN, FSRM_LIGHT_ALPHA,
+    FSRM_LIGHT_SPARKS, FSRM_LIGHT_ELECTRIC, FSRM_LIGHT_MAGIC, FSRM_LIGHT_OTHER,
+    FSRM_LIGHT_SOURCES
+} FsrMaskLight;
+#define FSRM_LIGHT_LISTS (FSRM_LIGHT_SOURCES - FSRM_LIGHT_SPARKS)   // the sources that take a shader list
+
 // Bits of a destination set (alpha replay: which mask images a draw is recorded into; plan: which masks are written).
 #define FSRM_DEST_REACTIVE 1u
 #define FSRM_DEST_TC 2u
@@ -55,10 +76,24 @@ typedef struct {
     UiTextId label, desc;      // the menu row
     const char *level_key;     // the setting for the strength in percent (a second row under it), NULL: none
     UiTextId level_label, level_desc;
+    const char *select_key;    // FSRM_ADDITIVE_LIGHT list sources: the setting that holds the fragment shader hashes
+                               // (hex, separated by commas or spaces), NULL: the source takes draws by blend kind
 } FsrMaskSource;
+
+// A setting of a method as a whole, shown as a numeric row under the sources of that method and mask (a source's own
+// strength is level_key). Not a source: it switches nothing on, it shapes what the method's sources write.
+typedef struct {
+    const char *key;           // percent setting, with its TOTK_ prefix
+    FsrMaskTarget target;
+    FsrMaskMethod method;
+    UiTextId label, desc;
+    int min, max, step;        // the menu slider
+} FsrMaskParam;
 
 int fsrmask_source_count(void);
 const FsrMaskSource *fsrmask_source(int i);   // NULL past the last
+int fsrmask_param_count(void);
+const FsrMaskParam *fsrmask_param(int i);     // NULL past the last
 
 // What one frame's mask pass does. Filled by fsrmask_plan from the settings, for the upscaler in use and for the masks
 // its context takes.
@@ -71,6 +106,9 @@ typedef struct {
     float alpha_cap[FSRM_TARGETS];   // the most the alpha replay puts into each mask
     unsigned alpha_dests;      // union of the destinations the alpha replay's blend kinds feed (FSRM_DEST_*)
     unsigned classes_dests;    // destinations some class feeds: with a class source on, the pass needs the G-buffer
+    unsigned light_dests;      // destinations the additive light replay feeds (FSRM_DEST_REACTIVE only, for now)
+    float light_level;         // the most the light replay puts into the Reactive mask
+    float light_floor;         // the tone-mapped light (0..1) below which it gives nothing
 } FsrMaskPlan;
 
 // The plan. fsr 0: DLSS, whose one bias mask takes the characters at char_level (the three character classes, no
@@ -89,6 +127,18 @@ unsigned fsrmask_alpha_dests(int blend_class);
 // intersects it with fsrmask_alpha_dests of the draw's blend kind: a draw of this type is recorded into the masks both
 // name. Same cache and thread rules as fsrmask_alpha_dests; 0 for a type out of range.
 unsigned fsrmask_draw_dests(int draw_type);
+
+// The additive light replay's choice of draws. dests: the destinations (FSRM_DEST_* bits) of the light replay a draw goes
+// into, from the settings: the sources that take every draw of its blend kind (kind, FsrMaskAdditive), and the list
+// sources that hold fs_hash (the fragment shader's fsrmask_spirv_hash; 0: unknown, no list takes it). Any thread. It does
+// not know which masks the FSR context takes (vk_dlaa.c vk_dlaa_light_dests masks that).
+unsigned fsrmask_light_dests(int kind, uint64_t fs_hash);
+// The destinations any light source is on for (the cheap gate before a draw's shader is hashed), same rules.
+unsigned fsrmask_light_any(void);
+// TOTK_FSR_ADD_LOG: 1 logs the fragment shaders of the additive draws the game makes, to find the ones to put on a list.
+int fsrmask_light_log(void);
+// FNV-1a over the SPIR-V bytes: the hash TOTK_DUMP_LOG prints as `fs` and the lists hold.
+uint64_t fsrmask_spirv_hash(const uint32_t *words, uint64_t count);
 
 // For the menu's rows (implemented in vk_dlaa.c): 1 when an FSR context exists, and then whether it takes the Reactive and
 // the T&C input. 0, outputs untouched, before the first context.

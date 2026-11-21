@@ -837,7 +837,15 @@ static void rows_fsr_masks(void) {
     int takes[FSRM_TARGETS] = {1, 1};
     bool known = dlaa_debug_available() && vk_dlaa_fsr_inputs(&takes[FSRM_REACTIVE], &takes[FSRM_TC]);
     int shown = -1;
+    // The settings of a method as a whole (fsrmask_param) follow the last source of that method and mask.
+    auto method_params = [](const FsrMaskSource *last) {
+        for (int k = 0; const FsrMaskParam *p = fsrmask_param(k); k++)
+            if (p->target == last->target && p->method == last->method)
+                opt_slider(p->key, p->label, p->min, p->max, p->desc, p->step, "%.0f %%");
+    };
+    const FsrMaskSource *prev = nullptr;
     for (int i = 0; const FsrMaskSource *s = fsrmask_source(i); i++) {
+        if (prev && (s->target != prev->target || s->method != prev->method)) method_params(prev);
         if ((int)s->target != shown) {   // the sources of a mask are together in the table
             shown = (int)s->target;
             opt_group(s->target == FSRM_TC ? UI_MENU_FSRM_TC_GROUP : UI_MENU_FSRM_R_GROUP);
@@ -845,7 +853,9 @@ static void rows_fsr_masks(void) {
         }
         opt_toggle(s->key, s->label, s->desc);
         if (s->level_key) opt_slider(s->level_key, s->level_label, 0, 100, s->level_desc, 5, "%.0f %%");
+        prev = s;
     }
+    if (prev) method_params(prev);
 }
 
 // TODO(debug-view): the Debug section of the Video tab and its labels (dlaa_debug.h); remove with the rest after the tests.

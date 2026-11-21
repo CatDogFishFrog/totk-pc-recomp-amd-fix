@@ -2,7 +2,10 @@
 // pass (vk_dlaa.c mv_pass, shaders/dlaa_mv.comp) and the alpha replay (vk_exec_draw.c alpha_draw) work from. The
 // description of the idea and of the headers' words is in fsr_mask.h; what the masks hold and what is established
 // about it is in docs/dlaa.md.
+#include <ctype.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
@@ -30,6 +33,7 @@ static const float TOP[FSRM_TARGETS] = {0.9f, 1.0f};
 #define G FSRM_GBUFFER_CLASS
 #define A FSRM_ALPHA_REPLAY
 #define D FSRM_DRAW_TYPE
+#define L FSRM_ADDITIVE_LIGHT
 // The table. The order is the order of the rows in the menu: each target's sources together. Every key has a row in
 // cfg.c (known, groups, metas) and in totk.ini.example; the level keys are percent.
 static const FsrMaskSource SRC[] = {
@@ -40,6 +44,18 @@ static const FsrMaskSource SRC[] = {
      "TOTK_FSR_MASK_R_FOLIAGE_LEVEL", UI_MENU_FSRM_LEVEL, UI_MENU_FSRM_R_FOLIAGE_LEVEL_DESC},
     {"TOTK_FSR_MASK_R_ALPHA_BLEND", R, A, FSRM_ALPHA_BLEND, UI_MENU_FSRM_L_ALPHA_BLEND, UI_MENU_FSRM_R_ALPHA_BLEND_DESC, NULL, 0, 0},
     {"TOTK_FSR_MASK_R_ALPHA_ADD", R, A, FSRM_ALPHA_ADD, UI_MENU_FSRM_L_ALPHA_ADD, UI_MENU_FSRM_R_ALPHA_ADD_DESC, NULL, 0, 0},
+    // Method 4, the additive light replay: the two sources that take every draw of a blend kind, then the four that take
+    // only the draws whose fragment shader is on their list (the setting named last; the lists are in totk.ini).
+    {"TOTK_FSR_MASK_R_ADD_PLAIN", R, L, FSRM_LIGHT_PLAIN, UI_MENU_FSRM_L_ADD_PLAIN, UI_MENU_FSRM_R_ADD_PLAIN_DESC, NULL, 0, 0, NULL},
+    {"TOTK_FSR_MASK_R_ADD_ALPHA", R, L, FSRM_LIGHT_ALPHA, UI_MENU_FSRM_L_ADD_ALPHA, UI_MENU_FSRM_R_ADD_ALPHA_DESC, NULL, 0, 0, NULL},
+    {"TOTK_FSR_MASK_R_ADD_SPARKS", R, L, FSRM_LIGHT_SPARKS, UI_MENU_FSRM_L_ADD_SPARKS, UI_MENU_FSRM_R_ADD_SPARKS_DESC, NULL, 0, 0,
+     "TOTK_FSR_ADD_SHADERS_SPARKS"},
+    {"TOTK_FSR_MASK_R_ADD_ELECTRIC", R, L, FSRM_LIGHT_ELECTRIC, UI_MENU_FSRM_L_ADD_ELECTRIC, UI_MENU_FSRM_R_ADD_ELECTRIC_DESC, NULL, 0, 0,
+     "TOTK_FSR_ADD_SHADERS_ELECTRIC"},
+    {"TOTK_FSR_MASK_R_ADD_MAGIC", R, L, FSRM_LIGHT_MAGIC, UI_MENU_FSRM_L_ADD_MAGIC, UI_MENU_FSRM_R_ADD_MAGIC_DESC, NULL, 0, 0,
+     "TOTK_FSR_ADD_SHADERS_MAGIC"},
+    {"TOTK_FSR_MASK_R_ADD_OTHER", R, L, FSRM_LIGHT_OTHER, UI_MENU_FSRM_L_ADD_OTHER, UI_MENU_FSRM_R_ADD_OTHER_DESC, NULL, 0, 0,
+     "TOTK_FSR_ADD_SHADERS_OTHER"},
     {"TOTK_FSR_MASK_R_DRAW_LINE_LOOP", R, D, FSRM_DRAW_LINE_LOOP, UI_MENU_FSRM_L_DRAW_LINE_LOOP, UI_MENU_FSRM_R_DRAW_LINE_LOOP_DESC, NULL, 0, 0},
     {"TOTK_FSR_MASK_R_DRAW_BYTE_INDEX", R, D, FSRM_DRAW_BYTE_INDEX, UI_MENU_FSRM_L_DRAW_BYTE_INDEX, UI_MENU_FSRM_R_DRAW_BYTE_INDEX_DESC, NULL, 0, 0},
     {"TOTK_FSR_MASK_R_DRAW_INDIRECT", R, D, FSRM_DRAW_INDIRECT, UI_MENU_FSRM_L_DRAW_INDIRECT, UI_MENU_FSRM_R_DRAW_INDIRECT_DESC, NULL, 0, 0},
@@ -51,17 +67,34 @@ static const FsrMaskSource SRC[] = {
     {"TOTK_FSR_MASK_TC_DRAW_BYTE_INDEX", T, D, FSRM_DRAW_BYTE_INDEX, UI_MENU_FSRM_L_DRAW_BYTE_INDEX, UI_MENU_FSRM_TC_DRAW_BYTE_INDEX_DESC, NULL, 0, 0},
     {"TOTK_FSR_MASK_TC_DRAW_INDIRECT", T, D, FSRM_DRAW_INDIRECT, UI_MENU_FSRM_L_DRAW_INDIRECT, UI_MENU_FSRM_TC_DRAW_INDIRECT_DESC, NULL, 0, 0},
 };
+
+// The settings of a method as a whole, shown under the sources of that method and mask. The additive light signal is one
+// image shared by every light source, so its strength and threshold cannot differ per source: they are the method's.
+static const FsrMaskParam PARAMS[] = {
+    {"TOTK_FSR_ADD_LEVEL", R, L, UI_MENU_FSRM_ADD_LEVEL, UI_MENU_FSRM_ADD_LEVEL_DESC, 0, 90, 5},
+    {"TOTK_FSR_ADD_THRESHOLD", R, L, UI_MENU_FSRM_ADD_THRESHOLD, UI_MENU_FSRM_ADD_THRESHOLD_DESC, 0, 90, 5},
+};
 #undef R
 #undef T
 #undef G
 #undef A
 #undef D
+#undef L
 #define NSRC ((int)(sizeof SRC / sizeof SRC[0]))
+#define NPARAM ((int)(sizeof PARAMS / sizeof PARAMS[0]))
 
 int fsrmask_source_count(void) { return NSRC; }
 const FsrMaskSource *fsrmask_source(int i) { return i >= 0 && i < NSRC ? &SRC[i] : NULL; }
+int fsrmask_param_count(void) { return NPARAM; }
+const FsrMaskParam *fsrmask_param(int i) { return i >= 0 && i < NPARAM ? &PARAMS[i] : NULL; }
 
 static unsigned dest_bit(FsrMaskTarget t) { return t == FSRM_TC ? FSRM_DEST_TC : FSRM_DEST_REACTIVE; }
+
+// A percent setting as a fraction in 0..top.
+static float clamp01(float v, float top) { return v <= 0 ? 0.0f : v >= top ? top : v; }
+
+// The highest threshold of the additive light signal: at 1 nothing could pass.
+#define LIGHT_FLOOR_MAX 0.95f
 
 // TOTK_FSR_ALPHA=0, the switch of the alpha replay before it had a row per source: both alpha sources off, whatever
 // their own settings say. Kept so a totk.ini or a test script that sets it still does.
@@ -91,11 +124,14 @@ void fsrmask_plan(FsrMaskPlan *p, int fsr, float char_level, int take_reactive, 
     static unsigned seen = ~0u;
     static int on[NSRC], legacy_off;
     static float lvl[NSRC];
+    static float light_level, light_floor;   // the additive light signal's strength and threshold (the method's PARAMS)
     static float seen_char = -1.0f;
     unsigned v = cfg_version();
     if (v != seen || char_level != seen_char) {
         for (int i = 0; i < NSRC; i++) on[i] = cfg_bool(SRC[i].key), lvl[i] = level_of(&SRC[i], char_level);
         legacy_off = alpha_switched_off();
+        light_level = clamp01((float)(cfg_double("TOTK_FSR_ADD_LEVEL") / 100.0), TOP[FSRM_REACTIVE]);
+        light_floor = clamp01((float)(cfg_double("TOTK_FSR_ADD_THRESHOLD") / 100.0), LIGHT_FLOOR_MAX);
         seen = v, seen_char = char_level;
     }
     for (int i = 0; i < NSRC; i++) {
@@ -109,9 +145,12 @@ void fsrmask_plan(FsrMaskPlan *p, int fsr, float char_level, int take_reactive, 
             p->classes_dests |= d;
         } else if (s->method == FSRM_ALPHA_REPLAY) {
             if (!legacy_off) p->alpha_dests |= d;
+        } else if (s->method == FSRM_ADDITIVE_LIGHT) {
+            if (light_level > 0) p->light_dests |= d;   // which draws it records: fsrmask_light_dests, per draw
         }
         // FSRM_DRAW_TYPE: no coverage of its own, so nothing in the plan; the replay asks fsrmask_draw_dests per draw
     }
+    p->light_level = light_level, p->light_floor = light_floor;
     for (int i = 0; i < FSRM_CHARACTER_CLASSES; i++)
         if (p->cls[i].reactive > 0) p->footprint = char_level;   // where an enabled character class just was
 }
@@ -147,4 +186,102 @@ unsigned fsrmask_alpha_dests(int blend_class) {
 
 unsigned fsrmask_draw_dests(int draw_type) {
     return (unsigned)draw_type < FSRM_DRAW_TYPES ? dest_slot(FSRM_ALPHA_CLASSES + draw_type) : 0;
+}
+
+// ---- the additive light replay's choice of draws (method 4)
+// Which draws go into the light image is decided per draw, on several threads, from the settings: the sources that take
+// every draw of a blend kind (a destination mask per kind) and the sources that take a draw whose fragment shader is on
+// their list. The answers are kept per cfg_version. A whoever-sees-a-stale-answer thread works them out again under
+// lt_lock (the lists are arrays, which an atomic cannot publish); the lock also covers the list reads.
+#define LIGHT_LIST_MAX 64   // hashes read from one list; the rest of a longer one is ignored
+static struct {
+    unsigned by_kind[FSRM_ADD_KINDS];                  // destinations of the sources that take every draw of a blend kind
+    unsigned list_dests[FSRM_LIGHT_LISTS];             // destinations of a list source that is on and holds a hash
+    int n[FSRM_LIGHT_LISTS];
+    uint64_t hash[FSRM_LIGHT_LISTS][LIGHT_LIST_MAX];
+} LT;
+static atomic_flag lt_lock = ATOMIC_FLAG_INIT;
+static _Atomic unsigned lt_seen = ~0u, lt_any, lt_log;
+
+static void lt_acquire(void) { while (atomic_flag_test_and_set_explicit(&lt_lock, memory_order_acquire)) {} }
+static void lt_release(void) { atomic_flag_clear_explicit(&lt_lock, memory_order_release); }
+
+// Hashes in hex, separated by anything that is not a hex digit ("0x" prefixes allowed); returns how many were read.
+static int parse_hashes(const char *text, uint64_t *out, int max) {
+    int n = 0;
+    while (text && *text && n < max) {
+        if (!isxdigit((unsigned char)*text)) { text++; continue; }
+        char *end;
+        uint64_t v = strtoull(text, &end, 16);
+        if (end == text) { text++; continue; }
+        text = end;
+        if (v) out[n++] = v;
+    }
+    return n;
+}
+
+// The answers again from the settings when they changed; called with lt_lock held.
+static void light_refresh(void) {
+    unsigned v = cfg_version();
+    if (atomic_load_explicit(&lt_seen, memory_order_relaxed) == v) return;
+    memset(&LT, 0, sizeof LT);
+    unsigned any = 0;
+    int live = cfg_double("TOTK_FSR_ADD_LEVEL") > 0;   // at strength 0 the light gives nothing: no draw is recorded
+    for (int i = 0; i < NSRC; i++) {
+        const FsrMaskSource *s = &SRC[i];
+        if (s->method != FSRM_ADDITIVE_LIGHT || !live || !cfg_bool(s->key)) continue;
+        unsigned d = dest_bit(s->target);
+        if (!s->select_key) {
+            LT.by_kind[s->what == FSRM_LIGHT_PLAIN ? FSRM_ADD_PLAIN : FSRM_ADD_ALPHA] |= d;
+            any |= d;
+        } else {
+            int l = s->what - FSRM_LIGHT_SPARKS;   // an empty list takes no draw, so the source counts for nothing
+            LT.n[l] = parse_hashes(cfg_get(s->select_key), LT.hash[l], LIGHT_LIST_MAX);
+            if (LT.n[l] > 0) LT.list_dests[l] |= d, any |= d;
+        }
+    }
+    atomic_store_explicit(&lt_any, any, memory_order_relaxed);
+    atomic_store_explicit(&lt_log, cfg_bool("TOTK_FSR_ADD_LOG") ? 1u : 0u, memory_order_relaxed);
+    atomic_store_explicit(&lt_seen, v, memory_order_release);
+}
+
+static void light_ensure(void) {
+    if (atomic_load_explicit(&lt_seen, memory_order_acquire) == cfg_version()) return;
+    lt_acquire();
+    light_refresh();
+    lt_release();
+}
+
+unsigned fsrmask_light_dests(int kind, uint64_t fs_hash) {
+    unsigned d = 0;
+    lt_acquire();
+    light_refresh();
+    if ((unsigned)kind < FSRM_ADD_KINDS) d = LT.by_kind[kind];
+    for (int l = 0; l < FSRM_LIGHT_LISTS && fs_hash; l++) {
+        if (!LT.list_dests[l]) continue;
+        for (int j = 0; j < LT.n[l]; j++)
+            if (LT.hash[l][j] == fs_hash) {
+                d |= LT.list_dests[l];
+                break;
+            }
+    }
+    lt_release();
+    return d;
+}
+
+unsigned fsrmask_light_any(void) {
+    light_ensure();
+    return atomic_load_explicit(&lt_any, memory_order_relaxed);
+}
+
+int fsrmask_light_log(void) {
+    light_ensure();
+    return (int)atomic_load_explicit(&lt_log, memory_order_relaxed);
+}
+
+uint64_t fsrmask_spirv_hash(const uint32_t *words, uint64_t count) {
+    const uint8_t *b = (const uint8_t *)words;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t i = 0; words && i < count * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
 }

@@ -311,6 +311,9 @@ static struct {
         VkImage tc, alpha_tc;    // FSR: the T&C mask (R8) and the alpha draws' image for it, like alpha, for the draws that feed T&C
         VmaAllocation tc_mem, alpha_tc_mem;
         VkImageView tc_view, alpha_tc_view;
+        VkImage light;           // FSR, method 4: the light the additive draws add (RGBA16F, 0 = none), made when a light source is first on
+        VmaAllocation light_mem;
+        VkImageView light_view;
         int chars_cur, chars_ok; // chars[chars_cur] is written next; chars_ok: the other holds last frame's
         NgxHandle *feat;         // DLSS only: FSR's one context is D.fx, whatever the size
         uint64_t used;           // evals count when it last ran
@@ -424,6 +427,8 @@ static void free_size(struct Size *e) {
     if (e->tc) vmaDestroyImage(c->vma, e->tc, e->tc_mem);
     if (e->alpha_tc_view) vkDestroyImageView(c->device, e->alpha_tc_view, NULL);
     if (e->alpha_tc) vmaDestroyImage(c->vma, e->alpha_tc, e->alpha_tc_mem);
+    if (e->light_view) vkDestroyImageView(c->device, e->light_view, NULL);
+    if (e->light) vmaDestroyImage(c->vma, e->light, e->light_mem);
     for (int i = 0; i < 2; i++) {
         if (e->chars_view[i]) vkDestroyImageView(c->device, e->chars_view[i], NULL);
         if (e->chars[i]) vmaDestroyImage(c->vma, e->chars[i], e->chars_mem[i]);
@@ -477,6 +482,31 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
     vkCmdPipelineBarrier2(cb, &di);
     e->w = w, e->h = h, e->ow = ow, e->oh = oh;
     return e;
+}
+
+// The light image of an entry (method 4), made the first time a light source is on: a full RGBA16F image costs memory
+// that the other users of FSR need not pay. 1 when e->light exists (and is in GENERAL, like every image of the entry).
+static int light_image(VkCommandBuffer cb, struct Size *e) {
+    if (e->light) return 1;
+    VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!image2d(e->w, e->h, VK_FORMAT_R16G16B16A16_SFLOAT, u, &e->light, &e->light_mem, &e->light_view)) {
+        rt_log("dlaa: the additive light image could not be made: the light sources of the FSR masks do nothing");
+        if (e->light_view) vkDestroyImageView(vk_ctx()->device, e->light_view, NULL);
+        if (e->light) vmaDestroyImage(vk_ctx()->vma, e->light, e->light_mem);
+        e->light = VK_NULL_HANDLE, e->light_view = VK_NULL_HANDLE;
+        return 0;
+    }
+    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = e->light,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+    vkCmdPipelineBarrier2(cb, &di);
+    return 1;
 }
 
 static void full_barrier(VkCommandBuffer cb) {
@@ -574,14 +604,15 @@ static int unj_put(VkCommandBuffer cb, const float *blk, float sx, float sy, VkB
 // history off entirely); the characters' mask has its own (char_bias).
 // (fsr_mask.c fsrmask_plan fills the caps now; this is where the Reactive one comes from.)
 
-// dlaa_mv.comp's push constants: 30 floats (size, jitter, mode, alpha, four class bands, outs), see mv_pass.
-#define DLAA_MV_PUSH_BYTES 120u
+// dlaa_mv.comp's push constants: 32 floats (size, jitter, mode, alpha, four class bands, outs, light), see mv_pass. 128
+// bytes is the least every device takes.
+#define DLAA_MV_PUSH_BYTES 128u
 
 static int mv_init(void) {
     if (D.mv_ok >= 0) return D.mv_ok;
     D.mv_ok = 0;
     const VkCtx *c = vk_ctx();
-    VkDescriptorSetLayoutBinding b[11] = {
+    VkDescriptorSetLayoutBinding b[12] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
@@ -592,10 +623,11 @@ static int mv_init(void) {
         {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 11, .pBindings = b};
+                                           .bindingCount = 12, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, DLAA_MV_PUSH_BYTES};
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
                               .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -669,7 +701,8 @@ static int inv4(const double m[16], double o[16]) {
 // The pass, recorded through the recorder like the replay's own commands. 0: no camera this frame (the vectors stay
 // zero and DLSS starts a new history). The plan (fsr_mask.h) says which mask sources are on: with class sources and this
 // frame's G-buffer classes (D.ids) the pass also writes e->mask (Reactive) and e->tc (T&C), and the alpha draws of the
-// plan's blend kinds go into e->alpha / e->alpha_tc first; *masks gets the FSRM_DEST_* bits of the masks it wrote.
+// plan's blend kinds go into e->alpha / e->alpha_tc first, the additive draws of the light sources into e->light;
+// *masks gets the FSRM_DEST_* bits of the masks it wrote.
 static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float jy, const FsrMaskPlan *mp,
                    unsigned *masks) {
     *masks = 0;
@@ -755,10 +788,22 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         alpha_used = vk_alphaobj_execute(ex, tg, zv, D.depth.format, w, h);
         full_barrier(cb);
     }
+    // The additive draws of method 4 (vk_exec_draw.c light_draw_) into e->light, cleared to 0, over the scene depth: the
+    // light they add, as the scene's own additive blend adds it. light_used: the image got draws.
+    unsigned light_used = 0;
+    if (mp->light_dests && light_image(cb, e)) {
+        VkClearColorValue zero = {{0, 0, 0, 0}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, e->light, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+        full_barrier(cb);
+        light_used = vk_lightobj_execute(ex, e->light_view, zv, D.depth.format, w, h);
+        full_barrier(cb);
+    }
     VkDescriptorImageInfo ali = {D.mv_samp, e->alpha_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo tci = {VK_NULL_HANDLE, e->tc_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo atci = {D.mv_samp, e->alpha_tc_view, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr[11] = {
+    VkDescriptorImageInfo lgi = {D.mv_samp, light_used ? e->light_view : e->alpha_view, VK_IMAGE_LAYOUT_GENERAL};   // a stand-in the shader does not read
+    VkWriteDescriptorSet wr[12] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &zi},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
@@ -780,13 +825,16 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &tci},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &atci}};
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &atci},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &lgi}};
     times_begin(cb);
     times_mark(cb, T_MV0);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_pipe);
-    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_layout, 0, 11, wr);
-    // The masks written: a class source needs this frame's classes (use), an alpha source its draws (alpha_used)
-    unsigned outs = (use ? mp->classes_dests : 0u) | alpha_used;
+    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_layout, 0, 12, wr);
+    // The masks written: a class source needs this frame's classes (use), an alpha or a light source its draws
+    // (alpha_used, light_used)
+    unsigned outs = (use ? mp->classes_dests : 0u) | alpha_used | light_used;
     float pc[DLAA_MV_PUSH_BYTES / 4] = {(float)w, (float)h, jx, jy,
                                         use ? 1.0f : 0.0f, use && e->chars_ok ? 1.0f : 0.0f,
                                         use ? mp->footprint : 0.0f, 0.0f,
@@ -798,6 +846,7 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         pc[14 + 4 * i] = use ? mp->cls[i].reactive : 0.0f, pc[15 + 4 * i] = use ? mp->cls[i].tc : 0.0f;
     }
     pc[28] = outs & FSRM_DEST_REACTIVE ? 1.0f : 0.0f, pc[29] = outs & FSRM_DEST_TC ? 1.0f : 0.0f;
+    pc[30] = light_used & FSRM_DEST_REACTIVE ? mp->light_level : 0.0f, pc[31] = mp->light_floor;
     vkCmdPushConstants(cb, D.mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
     full_barrier(cb);
@@ -1002,17 +1051,23 @@ static int ended_at(const VkExec *ex) {
     return !ex->chunked || ex->fence != D.end_fence || ex->pos >= D.end_pos;
 }
 
-// vk_exec_draw.c, for each draw into a blend-enabled target 0: 1 when it is drawn into the armed scene targets, some alpha
-// source is on and the FSR context takes the mask it feeds, so that the draw may go into a mask (alpha_draw lists the
-// ones that qualify, by blend kind through vk_dlaa_alpha_dests).
+// vk_exec_draw.c, for each draw into a blend-enabled target 0: 1 when it is drawn into the armed scene targets and some
+// alpha or light source is on (and the FSR context takes the mask it feeds), or the additive draws are being logged, so
+// that the draw may go into a mask (alpha_draw lists the ones that qualify, by blend kind through vk_dlaa_alpha_dests,
+// and by blend kind and fragment shader through vk_dlaa_light_dests).
 int vk_dlaa_reactive_alpha(const VkExec *ex) {
     if (!fsr_backend() || !dl_active() || !D.armed || ended_at(ex)) return 0;
     if (!ex->color[0].image || ex->color[0].image != D.color.image || ex->depth.image != D.depth.image) return 0;
-    return ((fsrmask_alpha_dests(FSRM_ALPHA_BLEND) | fsrmask_alpha_dests(FSRM_ALPHA_ADD)) & masks_wanted()) != 0;
+    return ((fsrmask_alpha_dests(FSRM_ALPHA_BLEND) | fsrmask_alpha_dests(FSRM_ALPHA_ADD) | fsrmask_light_any()) &
+            masks_wanted()) != 0 || fsrmask_light_log();
 }
 
 // The masks (FSRM_DEST_* bits) a draw of this blend kind goes into: the sources that are on, for the masks the context takes.
 unsigned vk_dlaa_alpha_dests(int blend_class) { return fsrmask_alpha_dests(blend_class) & masks_wanted(); }
+
+// The masks (FSRM_DEST_* bits) an additive draw goes into for the light replay: the sources that take its blend kind
+// (FSRM_ADD_*) or list its fragment shader's hash, for the masks the context takes.
+unsigned vk_dlaa_light_dests(int kind, uint64_t fs_hash) { return fsrmask_light_dests(kind, fs_hash) & masks_wanted(); }
 
 // The masks the type sources of a draw type name (fsr_mask.h FSRM_DRAW_*), for the masks the context takes.
 unsigned vk_dlaa_draw_dests(int draw_type) { return fsrmask_draw_dests(draw_type) & masks_wanted(); }
@@ -1753,7 +1808,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
             rt_log("fsr: masks given: reactive %s, transparency and composition %s (sources on: reactive %s, T&C %s; the "
                    "context takes reactive %s, T&C %s)",
                    masks & FSRM_DEST_REACTIVE ? "yes" : "not supplied", masks & FSRM_DEST_TC ? "yes" : "not supplied",
-                   plan.classes_dests & FSRM_DEST_REACTIVE || plan.alpha_dests & FSRM_DEST_REACTIVE ? "yes" : "none",
+                   plan.classes_dests & FSRM_DEST_REACTIVE || plan.alpha_dests & FSRM_DEST_REACTIVE ||
+                           plan.light_dests & FSRM_DEST_REACTIVE ? "yes" : "none",
                    plan.classes_dests & FSRM_DEST_TC || plan.alpha_dests & FSRM_DEST_TC ? "yes" : "none",
                    vk_ffx_uses_reactive(fx) ? "yes" : "no", vk_ffx_uses_transparency(fx) ? "yes" : "no");
         }

@@ -348,6 +348,30 @@
 # at some GPU cost): the alpha-blended ones, and the ones that add their colour scaled by alpha.
 # fsr_mask_r_alpha_blend = 1
 # fsr_mask_r_alpha_add = 1
+# Reactive mask, from the light the game's additive draws add (experimental, all off, at some GPU cost; test one at a
+# time). The draws are recorded a second time into an image that keeps the light they add, and the brightest channel of
+# it becomes the Reactive value: tone-mapped, nothing below fsr_add_threshold percent, at most fsr_add_level percent.
+# Two sources take every draw of a blend kind: plain additive draws (colour added as it is: sparks, glows, flames), and
+# draws that add their colour scaled by alpha. The other four take only draws whose fragment shader is on their list, so
+# that one kind of emitter can be tested alone: sparks and flames, electricity, magic, other. A list is the shader hashes
+# in hex (the `fs` value of TOTK_DUMP_LOG, or fsr_add_log below), separated by commas or spaces, like
+# `0123456789abcdef, fedcba9876543210` (a format example only); an empty list takes no draw. The draw types below widen
+# these sources as they widen the alpha ones.
+# fsr_mask_r_add_plain = 0
+# fsr_mask_r_add_alpha = 0
+# fsr_mask_r_add_sparks = 0
+# fsr_mask_r_add_electric = 0
+# fsr_mask_r_add_magic = 0
+# fsr_mask_r_add_other = 0
+# fsr_add_shaders_sparks = 
+# fsr_add_shaders_electric = 
+# fsr_add_shaders_magic = 
+# fsr_add_shaders_other = 
+# fsr_add_level = 60
+# fsr_add_threshold = 10
+# 1 logs, every 300 frames, the fragment shaders of the additive draws the game makes and how many each drew, to find
+# the hashes for the lists above (an effect on screen shows as a shader that appears with it). Needs dlaa_backend = fsr.
+# fsr_add_log = 0
 # Draw types the alpha replay takes only on request (experimental, all off, test one at a time). They add no coverage of
 # their own: a draw of the type goes into the masks that both its blend kind (the sources above) and its type name. Line
 # loops; draws with byte indices; indirect draws (the GPU reads their arguments again at the replay).

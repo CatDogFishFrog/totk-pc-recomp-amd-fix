@@ -113,7 +113,7 @@ zero outside covered draw pixels and on the sky (scene depth at the far plane).
 A draw qualifies only when it belongs to the armed light/depth targets, target 0 has blend enabled, and the RGB blend
 uses either `ONE_MINUS_SRC_ALPHA` for destination alpha coverage or `SRC_ALPHA`/`ONE` for alpha-scaled ADD coverage.
 It must also have a usable, non-multisample pipeline, enabled depth test, disabled depth writes, and no feedback or
-storage resources. Plain additive blends and unbuilt pipelines are omitted, and so are indirect draws, draws with byte
+storage resources. Plain additive blends (taken by Method 4 instead) and unbuilt pipelines are omitted, and so are indirect draws, draws with byte
 indices and line loops unless a draw-type source takes them (Method 3). The log line `vk_exec: reactive mask draws`
 reports omitted draws by cause.
 
@@ -165,10 +165,47 @@ replayed (the shader would run again with its side effects), for every type. Byt
 drawn by the host at all, so they are not replayed either. This is not a classification: a line loop or an indirect draw
 that qualifies is taken whatever it draws.
 
+### Method 4: additive light replay
+
+The alpha replay does not take plain additive draws (source ONE, destination ONE): their shader alpha is no coverage. Method 4
+takes them by what they add instead. The draws are recorded a second time, like Method 2 (`light_draw_`,
+`vk_lightobj_execute` in `vk_exec_draw.c`; same shaders, descriptors, jittered viewport, depth test without depth writes,
+no feedback or storage resources), but into an RGBA16F image `e->light` cleared to 0 and with the game's own additive
+blend, so the image holds the light those draws add (for the alpha-scaled kind already multiplied by their alpha). The image
+is made the first time a light source is on. `dlaa_mv.comp` takes its brightest channel `s`, tone-maps it (`t = s / (1 + s)`,
+a white of 1 gives 0.5), stretches what lies above the threshold over 0..1 and multiplies by the strength; the sky takes
+none. The result goes into the Reactive mask by the larger value, like every source. Which draws are recorded is decided
+per source:
+
+| Source (setting) | Takes | Default |
+| --- | --- | --- |
+| Plain additive draws (`fsr_mask_r_add_plain`) | every draw with source ONE over destination ONE | off |
+| Alpha-scaled additive draws, light signal (`fsr_mask_r_add_alpha`) | every draw with SRC_ALPHA over ONE; signal is the light, not the alpha (the coverage source of Method 2 is separate) | off |
+| Sparks and flames (`fsr_mask_r_add_sparks`) | a draw of either kind whose fragment shader hash is on `fsr_add_shaders_sparks` | off |
+| Electricity (`fsr_mask_r_add_electric`) | the same, list `fsr_add_shaders_electric` | off |
+| Magic effects (`fsr_mask_r_add_magic`) | the same, list `fsr_add_shaders_magic` | off |
+| Other emitters (`fsr_mask_r_add_other`) | the same, list `fsr_add_shaders_other` | off |
+
+The two parameters of the method, `fsr_add_level` (strength, default 60%, at most 90%) and `fsr_add_threshold` (default
+10%), are one pair for all sources, because the light of every source goes into one image; they are `FsrMaskParam` rows
+of `fsr_mask.c`, shown under the sources. A list is hex hashes of the fragment shader's SPIR-V (FNV-1a, the `fs` value of
+`TOTK_DUMP_LOG`, `fsrmask_spirv_hash`), separated by commas or spaces, at most 64; an empty list takes no draw. The groups
+(sparks, electricity, magic, other) are names for the lists, not something the game states: the hashes are put there by
+whoever has found them. `fsr_add_log = 1` logs every 300 frames the hash, blend kind and draw count of the additive draws
+(`fsr: additive draws ...`) to find them; `vk_exec: additive light mask draws` in the 600-frame summary counts recorded
+and refused draws. The draw types of Method 3 apply: a line-loop, byte-index or indirect additive draw is recorded when
+the Reactive source of its type is on. A draw both replays take is recorded twice, once for each image.
+
+Not established: that any additive draw's light corresponds to a pixel where FSR's history is wrong, that the tone map,
+threshold and strength defaults suit any effect (they are starting values nobody measured), and that a hash is stable
+across translator versions (it is of the translated SPIR-V). Plain additive draws also include glows, flares and light
+shafts, which the source cannot tell from sparks: the list sources exist so that one group is tested alone. Limits: only
+Reactive is fed (no T&C source); a draw with depth writes, no depth test, feedback or storage resources is not replayed.
+
 ### Not implemented
 
-Sources that need a draw allowlist, additive-specific replay (plain additive blends without an alpha factor),
-temporal-residual detection or reflection data flow are not implemented. Of the draw types, only the three of Method 3
+Sources that need a draw allowlist found by analysis (the lists of Method 4 are filled by hand), T&C sources for
+additive light, temporal-residual detection or reflection data flow are not implemented. Of the draw types, only the three of Method 3
 are replayed. No source detects animated textures or reflections.
 
 ## Rule: no stand-ins

@@ -3507,12 +3507,13 @@ typedef struct {
     uint64_t cam;                // the draw's camera block (c4), this frame's
     uint32_t first;              // first vertex of a draw without indices
     uint8_t kind, indexed;       // MO_MOTION or MO_ALPHA; 0: vkCmdDraw
-    uint8_t dests;               // MO_ALPHA: the masks it goes into (FSRM_DEST_* bits)
+    uint8_t dests;               // MO_ALPHA, MO_LIGHT: the masks it goes into (FSRM_DEST_* bits)
     uint8_t indirect;            // MO_ALPHA: drawn with vkCmdDrawIndexedIndirect (indexed is 1 too), arguments at ind/ind_off
     VkBuffer ind;
     VkDeviceSize ind_off;
 } MoDraw;
-enum { MO_MOTION, MO_ALPHA };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute
+enum { MO_MOTION, MO_ALPHA, MO_LIGHT };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute;
+                                          // MO_LIGHT: the additive light draws (light_draw_), recorded by vk_lightobj_execute
 typedef struct { VkBuffer b[17]; VkDeviceSize o[17], sz[17], str[17]; } MoVb;
 static struct {
     uint64_t frame, fence;       // the frame and submission the list belongs to
@@ -4174,6 +4175,16 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
 //     refuses storage the draw writes.
 // Each of them replays the shader again, so it must not have side effects: mo_desc already refuses the pipelines with
 // writable storage, images and texel buffers; none of the types lifts that.
+//
+// The additive light replay (method 4, fsr_mask.h FSRM_ADDITIVE_LIGHT) takes the draws whose blend adds light to the scene
+// without being coverage: plain additive (source ONE, destination ONE) and the alpha-scaled kind (SRC_ALPHA over ONE). It
+// records them, as the alpha replay does, with the game's own shaders, descriptors and depth test, but into an RGBA16F
+// image cleared to 0 and with the game's additive blend, so the image holds the light those draws add (for the second
+// kind already scaled by their alpha). dlaa_mv.comp turns its brightest channel into a Reactive value. A draw goes in when
+// a source takes its blend kind or lists its fragment shader (vk_dlaa_light_dests); the draw types of Method 3 apply to
+// it as to the alpha replay. A draw that both replays take is listed twice, once per replay (the alpha replay's R8 image
+// and this one hold different things). TOTK_FSR_ADD_LOG=1 logs the fragment shader hash of every additive draw seen, to
+// build the lists.
 typedef struct {
     int type;                    // FSRM_DRAW_* of a type taken on request, FSRM_DRAW_ORDINARY for the rest
     int indexed;                 // vkCmdDrawIndexed (also the indirect one); 0: vkCmdDraw
@@ -4193,6 +4204,10 @@ static struct {
     uint64_t type_seen[FSRM_DRAW_TYPES], type_listed[FSRM_DRAW_TYPES];   // draws of a type taken on request: seen, recorded
     uint64_t per_dest[FSRM_TARGETS];                                  // draws listed for each mask
     uint64_t dropped, ran, ran_draws;
+    uint64_t light_listed, light_off, light_ineligible, light_building, light_storage;   // the additive light replay: recorded;
+                                                                                         // additive but no source takes it; no depth test, writes depth or feedback;
+                                                                                         // waiting for a pipeline; with storage resources
+    uint64_t light_ran, light_ran_draws;
 } AL;
 
 // The blend kind of a draw whose alpha is its coverage (FSRM_ALPHA_BLEND: destination factor ONE_MINUS_SRC_ALPHA;
@@ -4204,33 +4219,17 @@ static int alpha_blend_class(const blend_st *b) {
     return -1;
 }
 
-// A draw that vk_dlaa_reactive_alpha accepted and the replay has just recorded: listed when it qualifies. The counts,
-// first vertex (no indices) or base_vertex and the index buffer (indices) are the draw's own.
-static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
-    VkExecDraw *D = ex->draw;
-    const VkPipeState *os = &D->B.st;
+// Lists one draw for a mask replay (kind: MO_ALPHA or MO_LIGHT): ms is the draw's pipeline state with the replay's target
+// format, blend and write mask, dests the masks it goes into. The pipeline, descriptors, buffers, viewport (jittered like
+// the scene's) and the counts, first vertex (no indices) or base_vertex and the index buffer (indices) are the draw's own.
+// 1 when the draw was listed; a draw whose pipeline is still being built or that has storage resources is counted, not listed.
+static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp, int kind, unsigned dests) {
     const VkExecTarget *z = &ex->depth;
-    if (!D->B.st_valid || !os->fs || os->samples > 1 || os->raster_discard || z->format != VK_FORMAT_D32_SFLOAT) return;
-    if (!os->ds.dt) { AL.no_test++; return; }
-    if (os->ds.dw) { AL.writes_depth++; return; }
-    if (os->feedback) { AL.feedback++; return; }
-    int bclass = alpha_blend_class(&os->blend[0]);
-    if (bclass < 0) { AL.no_factor++; return; }
-    unsigned dests = vk_dlaa_alpha_dests(bclass);
-    if (a->type != FSRM_DRAW_ORDINARY) dests &= vk_dlaa_draw_dests(a->type);   // a type is taken where its source says so
-    if (!dests) { AL.kind_off++; return; }   // no mask takes this blend kind (and type): the menu's FSR mask sources
+    uint64_t *building = kind == MO_ALPHA ? &AL.building : &AL.light_building;
+    uint64_t *storage = kind == MO_ALPHA ? &AL.storage : &AL.light_storage;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != z->format) mo_begin(ex, frame);
-    VkPipeState ms = *os;
-    memset(ms.color_fmt, 0, sizeof ms.color_fmt);
-    ms.color_fmt[0] = NVN_FORMAT_R8;
-    ms.feedback = 0, ms.ms.a2c = 0;
-    ms.color.blend_en = 1, ms.color.logic_op = 0;   // target 0 only
-    ms.blend[0] = (blend_st){.target = 0, .src_rgb = NVN_BLEND_FUNC_ZERO, .dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA,
-                             .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD,
-                             .eq_a = NVN_BLEND_EQUATION_ADD};
-    ms.chmask.mask = 0x1;   // red of target 0
-    ms.ds.dw = 0, ms.ds.st = 0;   // the game's own depth test; nothing is written
+    VkPipeState ms = *msp;
     static struct { VkPipeState st; const VkPipeInfo *info; int used; } pmemo[64];
     uint64_t ph = 0xcbf29ce484222325ull;
     for (size_t i = 0; i < sizeof ms; i += 8) {
@@ -4244,19 +4243,19 @@ static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
     if (pmemo[pi].used && !memcmp(&pmemo[pi].st, &ms, sizeof ms)) {
         info = pmemo[pi].info;
         pipe = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);   // its optimised build once swapped in
-        if (!pipe) { AL.building++; return; }
+        if (!pipe) { (*building)++; return 0; }
     } else {
         int pending = 0;
         pipe = vk_pipeline_graphics_async(&ms, &info, &pending, 0);
-        if (pending || !pipe || !info) { AL.building++; return; }
+        if (pending || !pipe || !info) { (*building)++; return 0; }
         pmemo[pi].st = ms, pmemo[pi].info = info, pmemo[pi].used = 1;
     }
     MQ.d = mo_grow(MQ.d, &MQ.cap, MQ.n + 1, sizeof *MQ.d);
     MoDraw *q = &MQ.d[MQ.n];
     memset(mo_ovr, 0, sizeof mo_ovr);
     mo_ovr_on = 0;   // the draw's own descriptors
-    if (!mo_desc(ex, info, q)) { AL.storage++; return; }
-    q->kind = MO_ALPHA, q->indexed = (uint8_t)a->indexed, q->first = a->first, q->cam = 0, q->dests = (uint8_t)dests;
+    if (!mo_desc(ex, info, q)) { (*storage)++; return 0; }
+    q->kind = (uint8_t)kind, q->indexed = (uint8_t)a->indexed, q->first = a->first, q->cam = 0, q->dests = (uint8_t)dests;
     q->indirect = a->type == FSRM_DRAW_INDIRECT, q->ind = a->ind, q->ind_off = a->ind_off;
     q->pipe = pipe, q->info = info;
     if (!MQ.nst || memcmp(&MQ.st[MQ.nst - 1], &ms, sizeof ms)) {
@@ -4271,24 +4270,172 @@ static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
     q->it = a->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     q->count = a->count, q->instances = a->instances, q->base_vertex = a->base_vertex, q->base_instance = a->base_instance;
     MQ.n++;
+    if (kind == MO_LIGHT) {
+        AL.light_listed++;
+        return 1;
+    }
     AL.listed++, a->indexed ? AL.indexed++ : AL.plain++;
     if (a->type != FSRM_DRAW_ORDINARY) AL.type_listed[a->type]++;
     for (int t = 0; t < FSRM_TARGETS; t++) AL.per_dest[t] += (dests >> t) & 1u;
+    return 1;
 }
 
-// Called for every draw into a blend-enabled target 0 (the caller has checked that cheaply); what is not for the mask
-// returns at once. A draw of a type taken on request (a->type) is only looked at when a source of that type is on.
+// A draw that vk_dlaa_reactive_alpha accepted and the replay has just recorded: listed when it qualifies for the alpha
+// replay (the R8 image of what stays see-through).
+static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
+    VkExecDraw *D = ex->draw;
+    const VkPipeState *os = &D->B.st;
+    const VkExecTarget *z = &ex->depth;
+    if (!D->B.st_valid || !os->fs || os->samples > 1 || os->raster_discard || z->format != VK_FORMAT_D32_SFLOAT) return;
+    if (!os->ds.dt) { AL.no_test++; return; }
+    if (os->ds.dw) { AL.writes_depth++; return; }
+    if (os->feedback) { AL.feedback++; return; }
+    int bclass = alpha_blend_class(&os->blend[0]);
+    if (bclass < 0) { AL.no_factor++; return; }
+    unsigned dests = vk_dlaa_alpha_dests(bclass);
+    if (a->type != FSRM_DRAW_ORDINARY) dests &= vk_dlaa_draw_dests(a->type);   // a type is taken where its source says so
+    if (!dests) { AL.kind_off++; return; }   // no mask takes this blend kind (and type): the menu's FSR mask sources
+    VkPipeState ms = *os;
+    memset(ms.color_fmt, 0, sizeof ms.color_fmt);
+    ms.color_fmt[0] = NVN_FORMAT_R8;
+    ms.feedback = 0, ms.ms.a2c = 0;
+    ms.color.blend_en = 1, ms.color.logic_op = 0;   // target 0 only
+    ms.blend[0] = (blend_st){.target = 0, .src_rgb = NVN_BLEND_FUNC_ZERO, .dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA,
+                             .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD,
+                             .eq_a = NVN_BLEND_EQUATION_ADD};
+    ms.chmask.mask = 0x1;   // red of target 0
+    ms.ds.dw = 0, ms.ds.st = 0;   // the game's own depth test; nothing is written
+    replay_record(ex, a, &ms, MO_ALPHA, dests);
+}
+
+// ---- additive light replay (method 4)
+// The blend kind of a draw that adds light (FSRM_ADD_PLAIN: source ONE over destination ONE; FSRM_ADD_ALPHA: SRC_ALPHA
+// over ONE), -1 for any other blend. The equation is ADD in both.
+static int light_blend_class(const blend_st *b) {
+    if (b->eq_rgb != NVN_BLEND_EQUATION_ADD || b->dst_rgb != NVN_BLEND_FUNC_ONE) return -1;
+    if (b->src_rgb == NVN_BLEND_FUNC_ONE) return FSRM_ADD_PLAIN;
+    if (b->src_rgb == NVN_BLEND_FUNC_SRC_ALPHA) return FSRM_ADD_ALPHA;
+    return -1;
+}
+
+// The hash of a fragment shader's SPIR-V that the lists hold (the same as the `fs` of TOTK_DUMP_LOG), kept per shader.
+static uint64_t light_fs_hash(const GfxShader *fs) {
+    static struct { const GfxShader *s; uint64_t h; } tab[1024];
+    static int n;
+    if (!fs) return 0;
+    for (int i = 0; i < n; i++)
+        if (tab[i].s == fs) return tab[i].h;
+    uint64_t words = 0;
+    const uint32_t *w = gfx_shader_spirv(fs, &words);
+    uint64_t h = fsrmask_spirv_hash(w, words);
+    if (n < 1024) tab[n].s = fs, tab[n].h = h, n++;
+    return h;
+}
+
+// TOTK_FSR_ADD_LOG=1: counts the additive draws per fragment shader and blend kind and logs them every 300 frames, so that
+// the shaders of an effect can be found (stand near it, read the line, put the hash on a list of fsr_mask.c).
+static void light_note(uint64_t hash, int kind) {
+    static struct { uint64_t hash, draws; int kind; } seen[128];
+    static int n;
+    static uint64_t since;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    int i = 0;
+    while (i < n && !(seen[i].hash == hash && seen[i].kind == kind)) i++;
+    if (i == n && n < 128) seen[n].hash = hash, seen[n].kind = kind, seen[n].draws = 0, n++;
+    if (i < n) seen[i].draws++;
+    if (!since) since = frame;
+    if (frame < since + 300) return;
+    char l[1500];
+    int o = 0;
+    for (int k = 0; k < n && o < 1400; k++) {
+        if (!seen[k].draws) continue;
+        o += snprintf(l + o, sizeof l - (size_t)o, " %016llx %s %llu;", (unsigned long long)seen[k].hash,
+                      seen[k].kind == FSRM_ADD_PLAIN ? "plain" : "alpha-scaled", (unsigned long long)seen[k].draws);
+        seen[k].draws = 0;
+    }
+    if (o) rt_log("fsr: additive draws in the last %llu frames (fragment shader hash, blend, draws):%s",
+                  (unsigned long long)(frame - since), l);
+    since = frame;
+}
+
+// A draw that vk_dlaa_reactive_alpha accepted: listed for the light replay when it adds light and a source takes it.
+static void light_draw_(VkExec *ex, const AlphaDraw *a) {
+    VkExecDraw *D = ex->draw;
+    const VkPipeState *os = &D->B.st;
+    const VkExecTarget *z = &ex->depth;
+    if (!D->B.st_valid || !os->fs || os->samples > 1 || os->raster_discard || z->format != VK_FORMAT_D32_SFLOAT) return;
+    int kind = light_blend_class(&os->blend[0]);
+    if (kind < 0) return;
+    int logging = fsrmask_light_log();
+    if (!logging && !fsrmask_light_any()) return;   // no light source is on: the shader is not even hashed
+    uint64_t fh = light_fs_hash(os->fs);
+    if (logging) light_note(fh, kind);
+    unsigned dests = vk_dlaa_light_dests(kind, fh);
+    if (a->type != FSRM_DRAW_ORDINARY) dests &= vk_dlaa_draw_dests(a->type);   // a type is taken where its source says so
+    if (!dests) { AL.light_off++; return; }
+    if (!os->ds.dt || os->ds.dw || os->feedback) { AL.light_ineligible++; return; }
+    VkPipeState ms = *os;
+    memset(ms.color_fmt, 0, sizeof ms.color_fmt);
+    ms.color_fmt[0] = NVN_FORMAT_RGBA16F;
+    ms.feedback = 0, ms.ms.a2c = 0;
+    ms.color.blend_en = 1, ms.color.logic_op = 0;   // target 0 only
+    ms.blend[0] = os->blend[0];   // the game's own additive blend of the colour, so the image sums the light the draws add
+    ms.blend[0].target = 0;
+    ms.blend[0].src_a = NVN_BLEND_FUNC_ONE, ms.blend[0].dst_a = NVN_BLEND_FUNC_ZERO, ms.blend[0].eq_a = NVN_BLEND_EQUATION_ADD;
+    ms.chmask.mask = 0x7;   // red, green and blue of target 0
+    ms.ds.dw = 0, ms.ds.st = 0;   // the game's own depth test; nothing is written
+    replay_record(ex, a, &ms, MO_LIGHT, dests);
+}
+
+// Called for every draw into a blend-enabled target 0 (the caller has checked that cheaply); what is not for a mask
+// returns at once. A draw of a type taken on request (a->type) is only looked at when a source of that type is on. The
+// same draw may be listed for both replays: the alpha one and the additive light one.
 static void alpha_draw(VkExec *ex, const AlphaDraw *a) {
     VkExecDraw *D = ex->draw;
     if (MO.failed || !D->B.st_valid || !vk_dlaa_reactive_alpha(ex)) return;
     if (ex->chunked) plat_mutex_lock(&mo_lock);
     if (a->type == FSRM_DRAW_ORDINARY) {
         alpha_draw_(ex, a);
+        light_draw_(ex, a);
     } else {
         AL.type_seen[a->type]++;
-        if (vk_dlaa_draw_dests(a->type)) alpha_draw_(ex, a);
+        if (vk_dlaa_draw_dests(a->type)) alpha_draw_(ex, a), light_draw_(ex, a);
     }
     if (ex->chunked) plat_mutex_unlock(&mo_lock);
+}
+
+// The draws of one kind taken out of the list into *out (a buffer of the caller's, grown here); the other kinds stay for the
+// next pass (the motion draws for vk_mvobj_execute). Returns how many.
+static int mo_take(int kind, MoDraw **out, int *cap) {
+    int n = 0, kept = 0;
+    for (int i = 0; i < MQ.n; i++) n += MQ.d[i].kind == kind;
+    if (!n) return 0;
+    *out = mo_grow(*out, cap, n, sizeof **out);
+    n = 0;
+    for (int i = 0; i < MQ.n; i++) {
+        if (MQ.d[i].kind == kind) (*out)[n++] = MQ.d[i];
+        else MQ.d[kept++] = MQ.d[i];
+    }
+    MQ.n = kept;
+    return n;
+}
+
+// One mask pass: the listed draws into target (a colour image of the replay's format) over the scene depth, which they
+// test against and do not write. Through the recorder, in order with the draws and the end of the scene.
+static void mask_pass(VkExec *ex, VkImageView target, VkImageView depth, uint32_t w, uint32_t h, const MoDraw *list, int n) {
+    VkCommandBuffer cb = ex->cb;
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target,
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = depth,
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
+                          .colorAttachmentCount = 1, .pColorAttachments = &ca, .pDepthAttachment = &da};
+    vkCmdBeginRendering(cb, &ri);
+    mo_emit_range(cb, list, n);
+    vkCmdEndRendering(cb);
+    ex->recorded += n;
 }
 
 // The list's alpha draws, each recorded into the image of every mask it feeds (target[FSRM_REACTIVE], target[FSRM_TC]: R8,
@@ -4317,17 +4464,8 @@ unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[FSRM_TARGETS],
     if (!MQ.n || MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != depth_fmt) return 0;
     static MoDraw *ab;
     static int abcap;
-    int na = 0, kept = 0;
-    for (int i = 0; i < MQ.n; i++) na += MQ.d[i].kind == MO_ALPHA;
+    int na = mo_take(MO_ALPHA, &ab, &abcap);
     if (!na) return 0;
-    ab = mo_grow(ab, &abcap, na, sizeof *ab);
-    na = 0;
-    for (int i = 0; i < MQ.n; i++) {
-        if (MQ.d[i].kind == MO_ALPHA) ab[na++] = MQ.d[i];
-        else MQ.d[kept++] = MQ.d[i];
-    }
-    MQ.n = kept;
-    VkCommandBuffer cb = ex->cb;
     static MoDraw *sel;
     static int selcap;
     unsigned got = 0;
@@ -4341,18 +4479,7 @@ unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[FSRM_TARGETS],
         ns = 0;
         for (int i = 0; i < na; i++)
             if (ab[i].dests >> t & 1u) sel[ns++] = ab[i];
-        VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target[t],
-                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-        VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = depth,
-                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-                                        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-        VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
-                              .colorAttachmentCount = 1, .pColorAttachments = &ca, .pDepthAttachment = &da};
-        vkCmdBeginRendering(cb, &ri);
-        mo_emit_range(cb, sel, ns);
-        vkCmdEndRendering(cb);
-        ex->recorded += ns;
+        mask_pass(ex, target[t], depth, w, h, sel, ns);
         AL.ran++, AL.ran_draws += (uint64_t)ns;
         got |= t == FSRM_TC ? FSRM_DEST_TC : FSRM_DEST_REACTIVE;
     }
@@ -4360,6 +4487,30 @@ unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[FSRM_TARGETS],
     vk_exec_draw_new_cb(ex);
     ex->dirty = VK_EXEC_DIRTY_ALL;
     return got;
+}
+
+// The list's additive light draws (light_draw_), recorded into target (RGBA16F, cleared to 0 by the caller) with the scene
+// depth. Returns FSRM_DEST_REACTIVE when the image got draws, 0 when the frame has none. The other kinds stay in the list.
+unsigned vk_lightobj_execute(VkExec *ex, VkImageView target, VkImageView depth, VkFormat depth_fmt, uint32_t w, uint32_t h) {
+    static uint64_t frames;
+    if (++frames % 600 == 0)
+        rt_log("vk_exec: additive light mask draws, in %llu frames: %llu recorded; not recorded: %llu additive draws no "
+               "source takes, %llu without depth test, writing depth or with feedback, %llu waiting for a pipeline, %llu "
+               "with storage resources; %llu passes, %.1f draws a pass", (unsigned long long)frames,
+               (unsigned long long)AL.light_listed, (unsigned long long)AL.light_off, (unsigned long long)AL.light_ineligible,
+               (unsigned long long)AL.light_building, (unsigned long long)AL.light_storage, (unsigned long long)AL.light_ran,
+               AL.light_ran ? (double)AL.light_ran_draws / (double)AL.light_ran : 0.0);
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (!MQ.n || MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != depth_fmt) return 0;
+    static MoDraw *lb;
+    static int lbcap;
+    int nl = mo_take(MO_LIGHT, &lb, &lbcap);
+    if (!nl) return 0;
+    mask_pass(ex, target, depth, w, h, lb, nl);
+    AL.light_ran++, AL.light_ran_draws += (uint64_t)nl;
+    vk_exec_draw_new_cb(ex);
+    ex->dirty = VK_EXEC_DIRTY_ALL;
+    return FSRM_DEST_REACTIVE;
 }
 
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth, VkFormat depth_fmt, uint32_t w,
