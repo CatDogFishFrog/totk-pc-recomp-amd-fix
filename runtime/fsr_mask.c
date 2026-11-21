@@ -10,6 +10,7 @@
 
 #include "cfg.h"
 #include "fsr_mask.h"
+#include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
 #include "fsr_mask_resid.h"
 
@@ -98,6 +99,7 @@ static const struct {
 } PROVIDERS[] = {
     {fsrgroup_source_count, fsrgroup_source, fsrgroup_diag_count, fsrgroup_diag},
     {fsrresid_source_count, fsrresid_source, fsrresid_diag_count, fsrresid_diag},
+    {fsrflow_source_count, fsrflow_source, fsrflow_diag_count, fsrflow_diag},
 };
 #define NPROV ((int)(sizeof PROVIDERS / sizeof PROVIDERS[0]))
 
@@ -212,6 +214,8 @@ void fsrmask_plan(FsrMaskPlan *p, int fsr, float char_level, int take_reactive, 
     for (int i = 0; i < FSRM_CHARACTER_CLASSES; i++)
         if (p->cls[i].reactive > 0) p->footprint = char_level;   // where an enabled character class just was
     p->alpha_dests |= fsrgroup_plan_dests(take_reactive, take_tc);   // draw groups (fsr_mask_group.c) are alpha replay too
+    p->alpha_dests |= fsrflow_plan_dests(take_reactive, take_tc);    // so are the data-flow draws (fsr_mask_flow.c): their coverage
+                                                                     // goes into the same R8 images, as binary coverage
 }
 
 // The replay's destinations per blend kind and per draw type, from the settings. The replay asks for every blend draw on
@@ -266,7 +270,7 @@ static void lt_acquire(void) { while (atomic_flag_test_and_set_explicit(&lt_lock
 static void lt_release(void) { atomic_flag_clear_explicit(&lt_lock, memory_order_release); }
 
 // Hashes in hex, separated by anything that is not a hex digit ("0x" prefixes allowed); returns how many were read.
-static int parse_hashes(const char *text, uint64_t *out, int max) {
+int fsrmask_parse_hashes(const char *text, uint64_t *out, int max) {
     int n = 0;
     while (text && *text && n < max) {
         if (!isxdigit((unsigned char)*text)) { text++; continue; }
@@ -295,7 +299,7 @@ static void light_refresh(void) {
             any |= d;
         } else {
             int l = s->what - FSRM_LIGHT_SPARKS;   // an empty list takes no draw, so the source counts for nothing
-            LT.n[l] = parse_hashes(cfg_get(s->select_key), LT.hash[l], LIGHT_LIST_MAX);
+            LT.n[l] = fsrmask_parse_hashes(cfg_get(s->select_key), LT.hash[l], LIGHT_LIST_MAX);
             if (LT.n[l] > 0) LT.list_dests[l] |= d, any |= d;
         }
     }

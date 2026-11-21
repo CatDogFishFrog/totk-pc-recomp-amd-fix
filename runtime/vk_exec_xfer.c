@@ -43,6 +43,7 @@
 #include "nvn_tex.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_dlaa.h"
 #include "vk_exec.h"
 
 enum { W_FORMAT, W_REGION, W_BUFFER, W_OVERLAP, W_COPY, W_CLEAR, W_QUERY, W_COUNT };
@@ -478,6 +479,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     ex->recorded++;
+    vk_dlaa_flow_copy(ex, s.img->image, d.img->image);   // a copy of the scene colour or depth (FSR mask data flow)
     vk_texture_gpu_written(p->dst);
 }
 

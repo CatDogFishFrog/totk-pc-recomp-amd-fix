@@ -395,6 +395,21 @@
 # fsr_draw_allow_r =
 # fsr_draw_allow_tc =
 # fsr_draw_log = 0
+# Data flow (experimental, all off, test one at a time; needs the sequential replay, replay_workers = 0): draws into the
+# light target that read the scene as drawn so far are recorded a second time and the pixels they cover go into the mask.
+# Per mask three kinds: refraction (samples a copy of the scene colour), screen-space (a copy of the colour and of the
+# depth) and other colour target (a target another pass drew this frame). Only draws with a depth test are taken.
+# fsr_flow_only_r / fsr_flow_only_tc restrict a mask's sources to fragment shader hashes (hex, commas or spaces) you have
+# confirmed with fsr_flow_log; empty means every draw of an enabled kind.
+# fsr_mask_r_flow_refract = 0
+# fsr_mask_r_flow_ssr = 0
+# fsr_mask_r_flow_target = 0
+# fsr_mask_tc_flow_refract = 0
+# fsr_mask_tc_flow_ssr = 0
+# fsr_mask_tc_flow_target = 0
+# fsr_flow_only_r =
+# fsr_flow_only_tc =
+# fsr_flow_log = 0
 # Residual after reprojection (experimental, off): colour that changed although the motion vector followed the surface,
 # limited to the foliage class, to a G-buffer class band, or (risky) to the whole picture, written into the T&C mask at
 # the given percent. fsr_resid_view draws the unrestricted residual map in the T&C tile of the menu's Debug view and gives

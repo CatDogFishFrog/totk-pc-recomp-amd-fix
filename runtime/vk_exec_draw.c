@@ -30,6 +30,7 @@
 #include "vk_exec.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
 #include "fsr_mask.h"
 #include "memx.h"
@@ -3513,8 +3514,9 @@ typedef struct {
     VkBuffer ind;
     VkDeviceSize ind_off;
 } MoDraw;
-enum { MO_MOTION, MO_ALPHA, MO_LIGHT };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute;
-                                          // MO_LIGHT: the additive light draws (light_draw_), recorded by vk_lightobj_execute
+enum { MO_MOTION, MO_ALPHA, MO_LIGHT, MO_FLOW };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute;
+                                          // MO_LIGHT: the additive light draws (light_draw_), recorded by vk_lightobj_execute;
+                                          // MO_FLOW: the data-flow draws (flow_draw), into the alpha images by vk_alphaobj_execute
 typedef struct { VkBuffer b[17]; VkDeviceSize o[17], sz[17], str[17]; } MoVb;
 static struct {
     uint64_t frame, fence;       // the frame and submission the list belongs to
@@ -4209,6 +4211,8 @@ static struct {
                                                                                          // additive but no source takes it; no depth test, writes depth or feedback;
                                                                                          // waiting for a pipeline; with storage resources
     uint64_t light_ran, light_ran_draws;
+    uint64_t flow_seen, flow_class[FSRF_CLASSES], flow_listed, flow_off, flow_no_test, flow_feedback, flow_type, flow_building,
+        flow_storage;   // data flow (method 7): draws into the scene targets looked at; by class; recorded; not recorded, by cause
 } AL;
 
 // The blend kind of a draw whose alpha is its coverage (FSRM_ALPHA_BLEND: destination factor ONE_MINUS_SRC_ALPHA;
@@ -4226,8 +4230,8 @@ static int alpha_blend_class(const blend_st *b) {
 // 1 when the draw was listed; a draw whose pipeline is still being built or that has storage resources is counted, not listed.
 static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp, int kind, unsigned dests) {
     const VkExecTarget *z = &ex->depth;
-    uint64_t *building = kind == MO_ALPHA ? &AL.building : &AL.light_building;
-    uint64_t *storage = kind == MO_ALPHA ? &AL.storage : &AL.light_storage;
+    uint64_t *building = kind == MO_ALPHA ? &AL.building : kind == MO_FLOW ? &AL.flow_building : &AL.light_building;
+    uint64_t *storage = kind == MO_ALPHA ? &AL.storage : kind == MO_FLOW ? &AL.flow_storage : &AL.light_storage;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != z->format) mo_begin(ex, frame);
     VkPipeState ms = *msp;
@@ -4271,6 +4275,10 @@ static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp,
     q->it = a->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     q->count = a->count, q->instances = a->instances, q->base_vertex = a->base_vertex, q->base_instance = a->base_instance;
     MQ.n++;
+    if (kind == MO_FLOW) {
+        AL.flow_listed++;
+        return 1;
+    }
     if (kind == MO_LIGHT) {
         AL.light_listed++;
         return 1;
@@ -4432,21 +4440,119 @@ static void alpha_draw(VkExec *ex, const AlphaDraw *a) {
     if (ex->chunked) plat_mutex_unlock(&mo_lock);
 }
 
+// ---- data-flow replay (method 7, fsr_mask_flow.h)
+// The images the fragment shader fs samples through the texture slots the draw has bound (the lookup of feedback_scan,
+// without its memo: this runs only while a data-flow source is on). At most max; 0 for a shader without textures.
+static int flow_sampled(const VkExec *ex, const GfxShader *fs, FsrFlowImage *out, int max) {
+    const GfxShaderRes *res;
+    int n = gfx_shader_resources(fs, GFX_RES_TEX, &res), got = 0, locked = 0;
+    for (int r = 0; r < n; r++)
+        for (int k = 0; k < (res[r].count ? res[r].count : 1); k++) {
+            int slot = res[r].slot + k;
+            uint64_t h = slot >= 0 && slot < 128 ? ex->tex[NVN_STAGE_FS][slot] : 0;
+            if (!h) continue;
+            if (!locked) vk_texture_lock(), locked = 1;
+            const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
+            if (img && img->image && got < max) out[got++] = (FsrFlowImage)(uintptr_t)img->image;
+        }
+    if (locked) vk_texture_unlock();
+    return got;
+}
+
+// A draw call: for a draw into the armed scene targets, sorts it by what it reads (fsrflow_classify) and, when a source
+// takes its class, lists it for the alpha replay as binary coverage: the game's shaders, descriptors, viewport and depth
+// test again into an R8 image, with a blend that writes zero where the draw covers a pixel (the images are cleared to 1
+// and read as 1 - value, so a covered pixel is full coverage, up to the mask's cap). A draw that wrote depth is tested
+// with the inclusive comparison, because the replay runs against the scene depth that holds the draw's own values. A draw
+// without a depth test is not taken: a full-screen composite that reads the scene would mark the whole picture. For a
+// draw into another colour target it only keeps the tracker's sets (which targets were drawn, which hold the scene).
+static void flow_draw(VkExec *ex, const AlphaDraw *a) {
+    VkExecDraw *D = ex->draw;
+    if (!fsrflow_active()) return;
+    if (ex->chunked) {   // the order of a copy and the draw that samples it is not known across chunks: not supplied, said once
+        static int said;
+        if (!said) said = 1, rt_log("fsr flow: not supplied: the replay records in chunks (TOTK_REPLAY_WORKERS), where the order of the "
+                                    "frame's ops is not known; the data-flow sources do nothing");
+        return;
+    }
+    if (MO.failed || !D->B.st_valid) return;
+    FsrFlowScene sc;
+    int phase = vk_dlaa_flow_scene(ex, &sc);
+    if (!phase) return;
+    const VkPipeState *os = &D->B.st;
+    if (!os->fs) return;
+    FsrFlowImage img[32];
+    if (phase == 2) {
+        int n = fsrflow_has_images(&sc) ? flow_sampled(ex, os->fs, img, 32) : 0;
+        fsrflow_note_draw(&sc, (FsrFlowImage)(uintptr_t)ex->color[0].image, img, n);
+        return;
+    }
+    AL.flow_seen++;
+    unsigned classes = fsrflow_classify(&sc, img, flow_sampled(ex, os->fs, img, 32));
+    if (!classes) return;
+    for (int c = 0; c < FSRF_CLASSES; c++) AL.flow_class[c] += (classes >> c) & 1u;
+    const VkExecTarget *z = &ex->depth;
+    uint64_t vh = 0, fh = fsrgroup_shader_hash(os->fs);
+    int journal = fsrflow_journal_on();
+    if (journal) vh = fsrgroup_shader_hash(os->vs);
+    unsigned dests = vk_dlaa_flow_dests(classes, fh);
+    FsrFlowVerdict v = FSRF_V_RECORDED;
+    uint64_t *cnt = NULL;
+    if (os->samples > 1 || os->raster_discard || z->format != VK_FORMAT_D32_SFLOAT) v = FSRF_V_OTHER;
+    else if (!dests) v = FSRF_V_NO_SOURCE, cnt = &AL.flow_off;
+    else if (a->type != FSRM_DRAW_ORDINARY) v = FSRF_V_TYPE, cnt = &AL.flow_type;
+    else if (!os->ds.dt) v = FSRF_V_NO_TEST, cnt = &AL.flow_no_test;
+    else if (os->feedback) v = FSRF_V_FEEDBACK, cnt = &AL.flow_feedback;
+    if (cnt) (*cnt)++;
+    if (v == FSRF_V_RECORDED) {
+        VkPipeState ms = *os;
+        memset(ms.color_fmt, 0, sizeof ms.color_fmt);
+        ms.color_fmt[0] = NVN_FORMAT_R8;
+        ms.feedback = 0, ms.ms.a2c = 0;
+        ms.color.blend_en = 1, ms.color.logic_op = 0;   // target 0 only
+        ms.blend[0] = (blend_st){.target = 0, .src_rgb = NVN_BLEND_FUNC_ZERO, .dst_rgb = NVN_BLEND_FUNC_ZERO,
+                                 .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD,
+                                 .eq_a = NVN_BLEND_EQUATION_ADD};
+        ms.chmask.mask = 0x1;   // red of target 0
+        if (os->ds.dw) {        // the replay tests against the depth this draw wrote: the comparison must pass at equality
+            if (os->ds.df == NVN_COMPARE_FUNC_LESS) ms.ds.df = NVN_COMPARE_FUNC_LEQUAL;
+            else if (os->ds.df == NVN_COMPARE_FUNC_GREATER) ms.ds.df = NVN_COMPARE_FUNC_GEQUAL;
+        }
+        ms.ds.dw = 0, ms.ds.st = 0;
+        uint64_t was_building = AL.flow_building;
+        if (!replay_record(ex, a, &ms, MO_FLOW, dests)) v = AL.flow_building != was_building ? FSRF_V_BUILDING : FSRF_V_STORAGE;
+    }
+    if (journal) {
+        FsrFlowDraw gd = {.depth_test = os->ds.dt, .depth_write = os->ds.dw, .color_fmt = os->color_fmt[0],
+                          .blend = os->color.blend_en & 1};
+        fsrflow_note(vh, fh, classes, &gd, v, v == FSRF_V_RECORDED ? dests : 0u, sc.frame);
+    }
+}
+
+// The mask replays of one draw call: the alpha, additive light and draw-group replays (blended draws only) and the data-flow
+// replay (every draw into the scene targets).
+static void mask_draws(VkExec *ex, const AlphaDraw *a) {
+    if (ex->draw->B.st.color.blend_en & 1) alpha_draw(ex, a);
+    flow_draw(ex, a);
+}
+
 // The draws of one kind taken out of the list into *out (a buffer of the caller's, grown here); the other kinds stay for the
 // next pass (the motion draws for vk_mvobj_execute). Returns how many.
-static int mo_take(int kind, MoDraw **out, int *cap) {
+static int mo_take_at(int kind, MoDraw **out, int *cap, int at) {
     int n = 0, kept = 0;
     for (int i = 0; i < MQ.n; i++) n += MQ.d[i].kind == kind;
     if (!n) return 0;
-    *out = mo_grow(*out, cap, n, sizeof **out);
+    *out = mo_grow(*out, cap, at + n, sizeof **out);
     n = 0;
     for (int i = 0; i < MQ.n; i++) {
-        if (MQ.d[i].kind == kind) (*out)[n++] = MQ.d[i];
+        if (MQ.d[i].kind == kind) (*out)[at + n++] = MQ.d[i];
         else MQ.d[kept++] = MQ.d[i];
     }
     MQ.n = kept;
     return n;
 }
+
+static int mo_take(int kind, MoDraw **out, int *cap) { return mo_take_at(kind, out, cap, 0); }
 
 // One mask pass: the listed draws into target (a colour image of the replay's format) over the scene depth, which they
 // test against and do not write. Through the recorder, in order with the draws and the end of the scene.
@@ -4488,11 +4594,22 @@ unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[FSRM_TARGETS],
                (unsigned long long)AL.type_listed[FSRM_DRAW_LINE_LOOP], (unsigned long long)AL.type_seen[FSRM_DRAW_BYTE_INDEX],
                (unsigned long long)AL.type_listed[FSRM_DRAW_BYTE_INDEX], (unsigned long long)AL.type_seen[FSRM_DRAW_INDIRECT],
                (unsigned long long)AL.type_listed[FSRM_DRAW_INDIRECT]);
+    if (frames % 600 == 0 && fsrflow_active())
+        rt_log("vk_exec: data-flow mask draws, in %llu frames: %llu draws into the scene targets looked at; read the scene as: "
+               "refraction %llu, screen-space %llu, other target %llu; %llu recorded; not recorded: %llu no source takes the class "
+               "or the shader list leaves it out, %llu without depth test, %llu with feedback, %llu of a draw type other than "
+               "ordinary, %llu waiting for a pipeline, %llu with storage resources", (unsigned long long)frames,
+               (unsigned long long)AL.flow_seen, (unsigned long long)AL.flow_class[FSRF_REFRACT],
+               (unsigned long long)AL.flow_class[FSRF_SSR], (unsigned long long)AL.flow_class[FSRF_TARGET],
+               (unsigned long long)AL.flow_listed, (unsigned long long)AL.flow_off, (unsigned long long)AL.flow_no_test,
+               (unsigned long long)AL.flow_feedback, (unsigned long long)AL.flow_type, (unsigned long long)AL.flow_building,
+               (unsigned long long)AL.flow_storage);
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (!MQ.n || MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != depth_fmt) return 0;
     static MoDraw *ab;
     static int abcap;
     int na = mo_take(MO_ALPHA, &ab, &abcap);
+    na += mo_take_at(MO_FLOW, &ab, &abcap, na);   // the data-flow draws share the alpha images (binary coverage)
     if (!na) return 0;
     static MoDraw *sel;
     static int selcap;
@@ -4668,8 +4785,8 @@ static void op_draw(VkExec *ex, const p_draw *d) {
         VkDescriptorBufferInfo qb = bind_index(ex, ix, sizeof *ix * 6 * q, VK_INDEX_TYPE_UINT32);
         free(ix);
         vkCmdDrawIndexed(ex->cb, 6 * q, inst, 0, 0, (uint32_t)d->base_instance);
-        if (D->B.st.color.blend_en & 1)   // the reactive mask's alpha draws (alpha_draw): the quads' own generated indices
-            alpha_draw(ex, &(AlphaDraw){.type = FSRM_DRAW_ORDINARY, .indexed = 1, .count = 6 * q, .instances = inst,
+        // the reactive mask's alpha draws (alpha_draw): the quads' own generated indices
+        mask_draws(ex, &(AlphaDraw){.type = FSRM_DRAW_ORDINARY, .indexed = 1, .count = 6 * q, .instances = inst,
                                         .base_instance = (uint32_t)d->base_instance,
                                         .itype = NVN_INDEX_TYPE_UNSIGNED_INT, .ib = qb.buffer, .ib_off = qb.offset});
         ex->recorded++;
@@ -4684,14 +4801,14 @@ static void op_draw(VkExec *ex, const p_draw *d) {
         vkCmdDrawIndexed(ex->cb, n + 1, inst, 0, 0, (uint32_t)d->base_instance);
     } else {
         vkCmdDraw(ex->cb, n, inst, first, (uint32_t)d->base_instance);
-        if (D->B.st.color.blend_en & 1)   // the reactive mask's alpha draws (alpha_draw)
-            alpha_draw(ex, &(AlphaDraw){.type = FSRM_DRAW_ORDINARY, .count = n, .instances = inst, .first = first,
+        // the reactive mask's alpha draws (alpha_draw)
+        mask_draws(ex, &(AlphaDraw){.type = FSRM_DRAW_ORDINARY, .count = n, .instances = inst, .first = first,
                                         .base_instance = (uint32_t)d->base_instance});
         ex->recorded++;
         return;
     }
-    if (D->B.st.color.blend_en & 1)   // line loops: taken only where a draw-type source says so (alpha_draw)
-        alpha_draw(ex, &(AlphaDraw){.type = FSRM_DRAW_LINE_LOOP, .indexed = 1, .count = n + 1, .instances = inst,
+    // line loops: taken only where a draw-type source says so (alpha_draw)
+    mask_draws(ex, &(AlphaDraw){.type = FSRM_DRAW_LINE_LOOP, .indexed = 1, .count = n + 1, .instances = inst,
                                     .base_instance = (uint32_t)d->base_instance, .itype = NVN_INDEX_TYPE_UNSIGNED_INT,
                                     .ib = loop_ib.buffer, .ib_off = loop_ib.offset});
     ex->recorded++;
@@ -4757,8 +4874,8 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
                      (uint32_t)d->base_instance);
     ex->recorded++;
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
-    if (D->B.st.color.blend_en & 1)   // the reactive mask's alpha draws (alpha_draw); byte indices only where a source says so
-        alpha_draw(ex, &(AlphaDraw){.type = d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? FSRM_DRAW_BYTE_INDEX : FSRM_DRAW_ORDINARY,
+    // the reactive mask's alpha draws (alpha_draw); byte indices only where a source says so
+    mask_draws(ex, &(AlphaDraw){.type = d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? FSRM_DRAW_BYTE_INDEX : FSRM_DRAW_ORDINARY,
                                     .indexed = 1, .count = (uint32_t)d->count,
                                     .instances = d->instances > 0 ? (uint32_t)d->instances : 1,
                                     .base_vertex = d->base_vertex, .base_instance = (uint32_t)d->base_instance,
@@ -4784,8 +4901,8 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     VK_MEM_USE(ib);
     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));
-    if (D->B.st.color.blend_en & 1)   // indirect draws: taken only where a draw-type source says so (alpha_draw)
-        alpha_draw(ex, &(AlphaDraw){.type = FSRM_DRAW_INDIRECT, .indexed = 1, .itype = d->itype, .ib = ib.buffer,
+    // indirect draws: taken only where a draw-type source says so (alpha_draw)
+    mask_draws(ex, &(AlphaDraw){.type = FSRM_DRAW_INDIRECT, .indexed = 1, .itype = d->itype, .ib = ib.buffer,
                                     .ib_off = ib.offset, .ind = ip.buffer, .ind_off = ip.offset});
     ex->recorded += 2;
     vk_mem_count(ip.cls, VK_MUSE_IND, sizeof(VkDrawIndexedIndirectCommand));

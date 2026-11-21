@@ -60,6 +60,14 @@ unsigned vk_dlaa_draw_dests(int draw_type);
 // takes; added to vk_dlaa_alpha_dests of the draw's blend kind.
 struct GfxShader;
 unsigned vk_dlaa_group_dests(const struct GfxShader *vs, const struct GfxShader *fs);
+// Data flow (method 7, fsr_mask_flow.h). vk_dlaa_flow_scene: 1 for a draw into the armed scene targets, 2 for a draw into
+// another colour target of a scene format while the scene is open, 0 otherwise (always 0 with chunks on); *sc names the
+// scene's light target and depth and the frame. vk_dlaa_flow_dests: the masks a draw of these classes goes into.
+// vk_dlaa_flow_copy: vk_exec_xfer.c's texture copies tell the tracker which images now hold the scene.
+struct FsrFlowScene;
+int vk_dlaa_flow_scene(const VkExec *ex, struct FsrFlowScene *sc);
+unsigned vk_dlaa_flow_dests(unsigned classes, uint64_t fs_hash);
+void vk_dlaa_flow_copy(const VkExec *ex, VkImage src, VkImage dst);
 unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[2], VkImageView depth, VkFormat depth_fmt, uint32_t w,
                              uint32_t h);
 // The additive light replay (method 4, fsr_mask.h FSRM_ADDITIVE_LIGHT): the additive draws are listed again during the

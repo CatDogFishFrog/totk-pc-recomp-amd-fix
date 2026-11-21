@@ -58,6 +58,7 @@ TESTS = {
     'exefs_plugins_test':       ('.venv', None, [], ''),
     'settings_doc_check':       ('.venv', None, [], ''),
     'mouse_direct_check':       ('.venv', 'cc', ['--cc', '<cc>'], 'compiles its checks with clang'),
+    'fsr_mask_flow_check':      ('.venv', 'cc', ['--cc', '<cc>'], 'compiles its checks with clang'),
     'cheats_vm_check':          ('.venv', 'cc', ['--cc', '<cc>'], 'compiles runtime/cheats.c into a harness with clang'),
     'diff/atomic':              ('.venv', None, [], ''),
     'diff/simd':                ('.venv', None, [], ''),

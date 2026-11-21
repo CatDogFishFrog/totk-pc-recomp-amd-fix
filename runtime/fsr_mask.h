@@ -26,6 +26,10 @@
 //   Residual (fsr_mask_resid.c): the per-pixel difference between this frame's light target and the previous one moved
 //     along the motion vectors; limited to a G-buffer class band (or, as an explicit experiment, the whole picture) it
 //     feeds the T&C mask.
+//   Data flow (fsr_mask_flow.c, method 7): the draws into the scene's light target whose fragment shader samples an image
+//     that holds the scene as drawn so far (a copy of the light target or of the scene depth, or a colour target another
+//     pass drew this frame) are recorded a second time as binary coverage into the alpha replay's images. Three kinds of
+//     reader (refraction, screen-space reflection, other colour target) are three sources per mask.
 // Which pixels a source marks is a hypothesis to test in the Debug view of the Video tab, not a known property of the
 // game's materials: docs/dlaa.md, "What goes into each mask".
 #pragma once
@@ -44,6 +48,7 @@ typedef enum {
     FSRM_ADDITIVE_LIGHT,
     FSRM_DRAW_GROUP,   // fsr_mask_group.c: allowlisted draw groups, by shader hash
     FSRM_RESIDUAL,     // fsr_mask_resid.c: temporal residual after reprojection
+    FSRM_DATA_FLOW,    // fsr_mask_flow.c: draws that read the scene as drawn so far (reflection, refraction, composition)
 } FsrMaskMethod;
 
 // G-buffer classes. The first three are the characters (they share the Character trails strength and the previous-frame
@@ -169,6 +174,10 @@ unsigned fsrmask_light_any(void);
 int fsrmask_light_log(void);
 // FNV-1a over the SPIR-V bytes: the hash TOTK_DUMP_LOG prints as `fs` and the lists hold.
 uint64_t fsrmask_spirv_hash(const uint32_t *words, uint64_t count);
+// Hex hashes in a setting's text, separated by anything that is not a hex digit ("0x" prefixes allowed), at most max, a
+// zero hash skipped; the lists of the additive light sources and of the data-flow filters are read with it. Returns how
+// many were read.
+int fsrmask_parse_hashes(const char *text, uint64_t *out, int max);
 
 // For the menu's rows (implemented in vk_dlaa.c): 1 when an FSR context exists, and then whether it takes the Reactive and
 // the T&C input. 0, outputs untouched, before the first context.

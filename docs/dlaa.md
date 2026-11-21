@@ -16,6 +16,7 @@ render resolution.
 | `runtime/vk_ffx.c`, `vk_ffx.h` | The FSR backend (Windows only): loads the AMD DLLs, creates the context, dispatches. |
 | `runtime/ffx_api_min.h` | Hand-copied descriptor layouts and constants of the FSR SDK 2.4.0 ffx-api (no SDK code is compiled in). |
 | `runtime/fsr_mask_group.c`, `runtime/fsr_mask_resid.c`, `runtime/shaders/dlaa_resid.comp` | Mask sources of Methods 5 and 6 (draw groups, temporal residual); the table and the `PROVIDERS` array of `fsr_mask.c` join them to the menu. |
+| `runtime/fsr_mask_flow.c` | Mask sources of Method 7 (draws that read the scene as drawn so far, by data flow): the image tracker, the classes, the journal; the replay itself is `flow_draw` in `vk_exec_draw.c`. |
 | `runtime/resolution.c` | Output and nominal scene sizes (`res_sizes`), and the Mipmap bias formulas (`res_dlss_lod_bias`, `res_fsr_lod_bias`). |
 | `runtime/vk_device.c` | Enables the device extensions and features FSR needs; logs them (`fsr_feature_log`). |
 | `runtime/vk_texture.c` | Adds the Mipmap bias to the material samplers (`vk_sampler_dlss_bias`, `make_sampler`). |
@@ -273,11 +274,62 @@ with the blanket sources. Draws without a blend (a separate replay) and plain ad
 The shader is new: `runtime/dlaa_resid_spv.h` is made by `python tools/build_shaders.py` (glslc and spirv-val needed), and
 `tools/build_game.py` refuses to build until it exists.
 
+### Method 7: data flow (reflections, refraction, composition)
+
+`runtime/fsr_mask_flow.c` follows image identity through the frame and sorts each draw into the scene's light target (with
+the scene depth) by what its fragment shader samples. Three sets are kept per frame: images that hold the scene's colour
+(a texture copy or blit from the light target, and a colour target a draw filled while sampling such an image), images that
+hold its depth (copies of the depth, likewise), and the colour targets other passes drew while the scene was open. The
+copy hook is the end of `copy_t2t` (`vk_exec_xfer.c`), the draw hook `flow_draw` (`vk_exec_draw.c`), the scene's identity
+comes from `vk_dlaa_flow_scene`.
+
+| Class | A draw into the scene targets that samples | Meant to find |
+| --- | --- | --- |
+| Refraction (`FSRF_REFRACT`) | an image holding the scene colour, none holding its depth | refraction, heat haze, glass or water that bends the picture |
+| Screen-space (`FSRF_SSR`) | an image holding the scene colour and one holding its depth | screen-space reflections |
+| Other colour target (`FSRF_TARGET`) | a colour target another pass drew this frame that holds neither | planar reflections, probes, offscreen composites |
+
+The classes do not overlap except that a draw can be Other-target as well. Each class is one source per mask:
+
+| Source (setting) | Mask | Default |
+| --- | --- | --- |
+| `fsr_mask_r_flow_refract`, `fsr_mask_r_flow_ssr`, `fsr_mask_r_flow_target` | Reactive | off |
+| `fsr_mask_tc_flow_refract`, `fsr_mask_tc_flow_ssr`, `fsr_mask_tc_flow_target` | T&C | off |
+
+The mask is the geometry of the draw, not the pass: a taken draw is recorded a second time like the alpha replay's (the
+game's shaders, descriptors, jittered viewport, depth test, no depth writes, no stencil) into the alpha replay's R8 image of
+the mask, with the blend `ZERO`/`ZERO` that writes 0 wherever the draw covers a pixel; the images are cleared to 1 and
+`dlaa_mv.comp` reads `1 - value`, so a covered pixel has full coverage, up to the mask's cap (0.9 Reactive, 1.0 T&C), and
+combines with the other sources by the larger value. The sources have no strength setting. A draw that wrote depth is
+replayed with the inclusive comparison (`LESS` becomes `LEQUAL`, `GREATER` becomes `GEQUAL`), because the replay runs
+against the scene depth that holds the draw's own values. A draw is left out when it has no depth test (a full-screen
+composite would mark the whole picture), when its pipeline is in the feedback layout (the alpha replay refuses those too,
+so a draw that samples the light target itself is classified but not replayed), when it is a line loop, byte-index or
+indirect draw, or when it has storage resources. `fsr_flow_only_r` and `fsr_flow_only_tc` restrict a mask's sources to
+fragment shader hashes that were confirmed one by one; an empty list takes every draw of an enabled class.
+
+The journal (`fsr_flow_log`) logs `fsr flow: new signature ...` the first time a (vertex shader, fragment shader, classes)
+is seen, with the state of its first draw and the verdict, and every 600 frames the counts that changed; the 600-frame
+summary line `vk_exec: data-flow mask draws` counts the classes and the causes. Suggested order: switch one source on with
+every other source off, look at the mask in the Debug view's inputs, find the shader hashes in the journal, put the
+confirmed ones in the list, and only then combine.
+
+Not established: that any class holds a category of material in this game (reading the scene is not proof of a
+reflection: the game's ordinary materials may read such targets too, and "Other colour target" is the broadest class); that
+the game gets its refraction or reflection input by a texture copy or a draw into another target at all (a draw that
+samples the light target in place is classified, not replayed); that the replay's coverage equals the visible area of the
+draw (instancing, stencil and later overdraw can change it). Limits: the tracker follows copies and draws of this frame
+only, so a texture that holds last frame's scene is not seen; a set holds an image until the frame ends even when the game
+reuses it; at most 64 images per set. It works on the sequential replay only: with `replay_workers` above 0 the order of a
+frame's ops across chunks is not known, the sources do nothing and the log says so once (`fsr flow: not supplied`). The
+tracker's logic (the sets and the classes) has a test that needs no game: `tests/fsr_mask_flow_check.py`. The replay itself
+has not been run against the game.
+
 ### Not implemented
 
-No source recognises animated textures or reflections by name, and reflection data flow is not tracked. Additive light
+No source recognises animated textures or reflections by name; Method 7 sorts draws by what they read, which is a hypothesis, not a recogniser. Additive light
 feeds only Reactive, not T&C. The residual can be limited by G-buffer class or left unrestricted, but not yet restricted
-to a confirmed draw group or pass area. Of the draw types, only the three described in Method 3 are replayed.
+to a confirmed draw group or pass area. Of the draw types, only the three described in Method 3 are replayed (Method 7 takes ordinary draws only).
 
 ## Rule: no stand-ins
 

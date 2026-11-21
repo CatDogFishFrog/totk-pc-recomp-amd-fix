@@ -47,6 +47,7 @@ static const char *const known[] = {
     "FREEZE_IDLE", "FREE_CORES", "FSR_ACCUMULATION", "FSR_ADD_LEVEL", "FSR_ADD_LOG", "FSR_ADD_SHADERS_ELECTRIC", "FSR_ADD_SHADERS_MAGIC", "FSR_ADD_SHADERS_OTHER", "FSR_ADD_SHADERS_SPARKS", "FSR_ADD_THRESHOLD", "FSR_ALPHA", "FSR_CAMERA_PLAIN", "FSR_DEBUG", "FSR_JITTER_SIGN",
     "FSR_MASK_R_LINK", "FSR_MASK_R_CREATURES", "FSR_MASK_R_HELD", "FSR_MASK_R_FOLIAGE", "FSR_MASK_R_FOLIAGE_LEVEL", "FSR_MASK_R_ALPHA_BLEND", "FSR_MASK_R_ALPHA_ADD", "FSR_MASK_R_ADD_PLAIN", "FSR_MASK_R_ADD_ALPHA", "FSR_MASK_R_ADD_SPARKS", "FSR_MASK_R_ADD_ELECTRIC", "FSR_MASK_R_ADD_MAGIC", "FSR_MASK_R_ADD_OTHER", "FSR_MASK_R_DRAW_LINE_LOOP", "FSR_MASK_R_DRAW_BYTE_INDEX", "FSR_MASK_R_DRAW_INDIRECT", "FSR_MASK_R_DRAW_GROUP",
     "FSR_MASK_TC_FOLIAGE", "FSR_MASK_TC_FOLIAGE_LEVEL", "FSR_MASK_TC_ALPHA_BLEND", "FSR_MASK_TC_ALPHA_ADD", "FSR_MASK_TC_DRAW_LINE_LOOP", "FSR_MASK_TC_DRAW_BYTE_INDEX", "FSR_MASK_TC_DRAW_INDIRECT", "FSR_MASK_TC_DRAW_GROUP",
+    "FSR_MASK_R_FLOW_REFRACT", "FSR_MASK_R_FLOW_SSR", "FSR_MASK_R_FLOW_TARGET", "FSR_MASK_TC_FLOW_REFRACT", "FSR_MASK_TC_FLOW_SSR", "FSR_MASK_TC_FLOW_TARGET", "FSR_FLOW_ONLY_R", "FSR_FLOW_ONLY_TC", "FSR_FLOW_LOG",
     "FSR_DRAW_ALLOW_R", "FSR_DRAW_ALLOW_TC", "FSR_DRAW_LOG", "FSR_MASK_TC_RESID_FOLIAGE", "FSR_MASK_TC_RESID_FOLIAGE_LEVEL", "FSR_MASK_TC_RESID_CLASS", "FSR_MASK_TC_RESID_CLASS_LEVEL", "FSR_MASK_TC_RESID_ALL", "FSR_MASK_TC_RESID_ALL_LEVEL", "FSR_RESID_VIEW", "FSR_RESID_THRESHOLD", "FSR_RESID_EDGE", "FSR_RESID_CLASS_LO", "FSR_RESID_CLASS_HI", "FSR_MIN_DISOCCLUSION",
     "FSR_REACTIVENESS_SCALE", "FSR_SHARPNESS", "FSR_SHADING_CHANGE_SCALE", "FSR_VELOCITY_FACTOR",
     "FULLSCREEN", "FXAA",
@@ -92,7 +93,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"DLAA", "display"}, {"DLAA_BACKEND", "display"}, {"DLSS", "display"}, {"DLSS_PRESET", "display"}, {"DLSS_CHAR_MASK", "display"}, {"DLSS_FIXED_EXPOSURE", "display"}, {"DLAA_EFFECTS_AFTER", "display"},
     {"FSR_MASK_R_LINK", "display"}, {"FSR_MASK_R_CREATURES", "display"}, {"FSR_MASK_R_HELD", "display"}, {"FSR_MASK_R_FOLIAGE", "display"}, {"FSR_MASK_R_FOLIAGE_LEVEL", "display"}, {"FSR_MASK_R_ALPHA_BLEND", "display"}, {"FSR_MASK_R_ALPHA_ADD", "display"}, {"FSR_MASK_R_ADD_PLAIN", "display"}, {"FSR_MASK_R_ADD_ALPHA", "display"}, {"FSR_MASK_R_ADD_SPARKS", "display"}, {"FSR_MASK_R_ADD_ELECTRIC", "display"}, {"FSR_MASK_R_ADD_MAGIC", "display"}, {"FSR_MASK_R_ADD_OTHER", "display"},
     {"FSR_MASK_R_DRAW_LINE_LOOP", "display"}, {"FSR_MASK_R_DRAW_BYTE_INDEX", "display"}, {"FSR_MASK_R_DRAW_INDIRECT", "display"}, {"FSR_MASK_R_DRAW_GROUP", "display"}, {"FSR_MASK_TC_FOLIAGE", "display"}, {"FSR_MASK_TC_FOLIAGE_LEVEL", "display"}, {"FSR_MASK_TC_ALPHA_BLEND", "display"}, {"FSR_MASK_TC_ALPHA_ADD", "display"}, {"FSR_MASK_TC_DRAW_LINE_LOOP", "display"}, {"FSR_MASK_TC_DRAW_BYTE_INDEX", "display"}, {"FSR_MASK_TC_DRAW_INDIRECT", "display"}, {"FSR_MASK_TC_DRAW_GROUP", "display"},
-    {"FSR_ADD_LEVEL", "display"}, {"FSR_ADD_THRESHOLD", "display"}, {"FSR_ADD_SHADERS_SPARKS", "display"}, {"FSR_ADD_SHADERS_ELECTRIC", "display"}, {"FSR_ADD_SHADERS_MAGIC", "display"}, {"FSR_ADD_SHADERS_OTHER", "display"}, {"FSR_DRAW_ALLOW_R", "display"}, {"FSR_DRAW_ALLOW_TC", "display"}, {"FSR_DRAW_LOG", "display"}, {"FSR_MASK_TC_RESID_FOLIAGE", "display"}, {"FSR_MASK_TC_RESID_FOLIAGE_LEVEL", "display"}, {"FSR_MASK_TC_RESID_CLASS", "display"}, {"FSR_MASK_TC_RESID_CLASS_LEVEL", "display"}, {"FSR_MASK_TC_RESID_ALL", "display"}, {"FSR_MASK_TC_RESID_ALL_LEVEL", "display"}, {"FSR_RESID_VIEW", "display"}, {"FSR_RESID_THRESHOLD", "display"}, {"FSR_RESID_EDGE", "display"}, {"FSR_RESID_CLASS_LO", "display"}, {"FSR_RESID_CLASS_HI", "display"},
+    {"FSR_ADD_LEVEL", "display"}, {"FSR_ADD_THRESHOLD", "display"}, {"FSR_ADD_SHADERS_SPARKS", "display"}, {"FSR_ADD_SHADERS_ELECTRIC", "display"}, {"FSR_ADD_SHADERS_MAGIC", "display"}, {"FSR_ADD_SHADERS_OTHER", "display"}, {"FSR_MASK_R_FLOW_REFRACT", "display"}, {"FSR_MASK_R_FLOW_SSR", "display"}, {"FSR_MASK_R_FLOW_TARGET", "display"}, {"FSR_MASK_TC_FLOW_REFRACT", "display"}, {"FSR_MASK_TC_FLOW_SSR", "display"}, {"FSR_MASK_TC_FLOW_TARGET", "display"}, {"FSR_FLOW_ONLY_R", "display"}, {"FSR_FLOW_ONLY_TC", "display"}, {"FSR_FLOW_LOG", "display"}, {"FSR_DRAW_ALLOW_R", "display"}, {"FSR_DRAW_ALLOW_TC", "display"}, {"FSR_DRAW_LOG", "display"}, {"FSR_MASK_TC_RESID_FOLIAGE", "display"}, {"FSR_MASK_TC_RESID_FOLIAGE_LEVEL", "display"}, {"FSR_MASK_TC_RESID_CLASS", "display"}, {"FSR_MASK_TC_RESID_CLASS_LEVEL", "display"}, {"FSR_MASK_TC_RESID_ALL", "display"}, {"FSR_MASK_TC_RESID_ALL_LEVEL", "display"}, {"FSR_RESID_VIEW", "display"}, {"FSR_RESID_THRESHOLD", "display"}, {"FSR_RESID_EDGE", "display"}, {"FSR_RESID_CLASS_LO", "display"}, {"FSR_RESID_CLASS_HI", "display"},
     {"REFLEX", "display"}, {"FXAA", "display"},
     {"DEVICE_PROFILE", "display"}, {"ASSUME_FOCUS", "display"},
     {"DISCORD_RPC", "discord"}, {"DISCORD_APP_ID", "discord"}, {"DISCORD_IMAGE", "discord"},
@@ -154,6 +155,16 @@ static const CfgMeta metas[] = {
     {"DLSS_CHAR_MASK", "65", "0|35|65|100", LIVE}, {"REFLEX", "off", "off|on|boost", RESTART}, {"FXAA", "1", "0|1", LIVE},
     // FSR mask sources (fsr_mask.c): one switch per way a pixel gets into the Reactive or the T&C mask; the level keys are percent
     // FSR mask sources of methods 5 and 6 (fsr_mask_group.c, fsr_mask_resid.c)
+    // FSR mask sources of method 7 (fsr_mask_flow.c)
+    {"FSR_MASK_R_FLOW_REFRACT", "0", "0|1", LIVE},
+    {"FSR_MASK_R_FLOW_SSR", "0", "0|1", LIVE},
+    {"FSR_MASK_R_FLOW_TARGET", "0", "0|1", LIVE},
+    {"FSR_MASK_TC_FLOW_REFRACT", "0", "0|1", LIVE},
+    {"FSR_MASK_TC_FLOW_SSR", "0", "0|1", LIVE},
+    {"FSR_MASK_TC_FLOW_TARGET", "0", "0|1", LIVE},
+    {"FSR_FLOW_LOG", "0", "0|1", LIVE},
+    {"FSR_FLOW_ONLY_R", "", NULL, LIVE},
+    {"FSR_FLOW_ONLY_TC", "", NULL, LIVE},
     {"FSR_MASK_R_DRAW_GROUP", "0", "0|1", LIVE},
     {"FSR_MASK_TC_DRAW_GROUP", "0", "0|1", LIVE},
     {"FSR_DRAW_ALLOW_R", "", NULL, LIVE},

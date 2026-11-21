@@ -31,6 +31,7 @@
 #include "vk_rec.h"
 #include "dlaa_debug.h"   // TODO(debug-view)
 #include "fsr_mask.h"
+#include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
 #include "fsr_mask_resid.h"
 #include "dlaa_mv_spv.h"
@@ -1080,6 +1081,37 @@ unsigned vk_dlaa_group_dests(const struct GfxShader *vs, const struct GfxShader 
 
 // The masks the type sources of a draw type name (fsr_mask.h FSRM_DRAW_*), for the masks the context takes.
 unsigned vk_dlaa_draw_dests(int draw_type) { return fsrmask_draw_dests(draw_type) & masks_wanted(); }
+
+// ---- data flow (method 7, fsr_mask_flow.c)
+// Where a draw or a copy stands in the scene, for the tracker: 1 a draw into the armed scene targets (the light target with
+// the scene depth: *sc names them), 2 a draw into another colour target of a scene format while the scene is open, 0
+// anything else, and always 0 with chunks on (the ops of a frame are not in order there) or with no mask the FSR context
+// takes. sc->light is 0 until the frame is armed.
+static int scene_color(VkFormat f);
+static int flow_scene(const VkExec *ex, FsrFlowScene *sc) {
+    if (ex->chunked || !fsr_backend() || !dl_active() || !D.gbuf || ended_at(ex) || !masks_wanted()) return 0;
+    sc->light = D.armed ? (FsrFlowImage)(uintptr_t)D.color.image : 0;
+    sc->depth = D.armed ? (FsrFlowImage)(uintptr_t)D.depth.image : 0;
+    sc->frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    const VkExecTarget *c = &ex->color[0];
+    if (!c->image) return 0;
+    if (D.armed && c->image == D.color.image && ex->depth.image == D.depth.image) return 1;
+    if (c->image == D.glight || (D.armed && c->image == D.color.image) || !scene_color(c->format)) return 0;
+    return 2;
+}
+
+int vk_dlaa_flow_scene(const VkExec *ex, FsrFlowScene *sc) { return flow_scene(ex, sc); }
+
+// The masks a draw of these classes (FSRF_BIT) and fragment shader hash goes into, for the masks the context takes.
+unsigned vk_dlaa_flow_dests(unsigned classes, uint64_t fs_hash) { return fsrflow_dests(classes, fs_hash) & masks_wanted(); }
+
+// vk_exec_xfer.c, after a texture copy or blit: a copy of the scene colour or depth is one more image that holds it.
+void vk_dlaa_flow_copy(const VkExec *ex, VkImage src, VkImage dst) {
+    if (ex->chunked || !fsrflow_active() || !fsr_backend() || !dl_active() || !D.gbuf || !D.armed || ended_at(ex)) return;
+    FsrFlowScene sc = {.light = (FsrFlowImage)(uintptr_t)D.color.image, .depth = (FsrFlowImage)(uintptr_t)D.depth.image,
+                       .frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED)};
+    fsrflow_note_copy(&sc, (FsrFlowImage)(uintptr_t)src, (FsrFlowImage)(uintptr_t)dst);
+}
 
 // The viewport and scissor of the scene's draws against the render area and the depth target they draw into, logged once
 // for each distinct combination (eight at most). The render resolution the upscaler gets is the size of the light target
