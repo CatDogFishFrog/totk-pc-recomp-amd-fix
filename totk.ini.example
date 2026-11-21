@@ -363,6 +363,30 @@
 # fsr_mask_tc_draw_line_loop = 0
 # fsr_mask_tc_draw_byte_index = 0
 # fsr_mask_tc_draw_indirect = 0
+# Draw groups (experimental, off): the alpha replay restricted to draws whose vertex and fragment shader hashes are in a
+# list, one list per mask. Hashes are the ones TOTK_DUMP writes in passes.txt ("vs <hash> fs <hash>") or the draw journal
+# logs; an entry is "fs", "vs:fs", "*:fs" or "vs:*" in hex, separated by commas. An empty list does nothing.
+# fsr_mask_r_draw_group = 0
+# fsr_mask_tc_draw_group = 0
+# fsr_draw_allow_r =
+# fsr_draw_allow_tc =
+# fsr_draw_log = 0
+# Residual after reprojection (experimental, off): colour that changed although the motion vector followed the surface,
+# limited to the foliage class, to a G-buffer class band, or (risky) to the whole picture, written into the T&C mask at
+# the given percent. fsr_resid_view draws the unrestricted residual map in the T&C tile of the menu's Debug view and gives
+# FSR nothing. The threshold is the percent of relative change below which a pixel counts as stable; the edge is the motion
+# vector jump in pixels that leaves a disocclusion edge out (0: off).
+# fsr_mask_tc_resid_foliage = 0
+# fsr_mask_tc_resid_foliage_level = 25
+# fsr_mask_tc_resid_class = 0
+# fsr_mask_tc_resid_class_level = 25
+# fsr_mask_tc_resid_all = 0
+# fsr_mask_tc_resid_all_level = 25
+# fsr_resid_view = 0
+# fsr_resid_threshold = 15
+# fsr_resid_edge = 1
+# fsr_resid_class_lo = 0
+# fsr_resid_class_hi = 0
 # NVIDIA Reflex Low Latency (NVIDIA GPUs supporting VK_NV_low_latency2): off, on, or boost.
 # Reduces system input latency; boost keeps GPU clocks high in CPU-bound scenes. Read at start.
 # reflex = off

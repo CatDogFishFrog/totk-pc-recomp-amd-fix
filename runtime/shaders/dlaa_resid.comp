@@ -1,0 +1,80 @@
+#version 450
+// Temporal residual for the FSR mask sources (fsr_mask_resid.c, method 6). For each pixel it compares the luminance of
+// this frame's light target with last frame's, taken at the place the motion vector says the surface was, and writes how
+// far this frame's value lies outside the range of last frame's 3x3 neighbourhood there, relative to the brighter of
+// the two. The range, not one sample, takes the sub-pixel jitter and the resampling out of the result; what is left is
+// colour that changed although the motion vector followed the surface, which is what an animated shader looks like.
+// It is a locator of instability and not a recogniser of materials: lighting changes, noise, wrong vectors and
+// disocclusions give a residual too. Disocclusion edges are left out where the motion vector jumps against a neighbour
+// two pixels away (pc.tune.y, render pixels, 0: off) and where the previous position falls outside the picture.
+//
+// The luminance of this frame is written to hist_cur for the next frame. The residual goes, as the map the Debug view can
+// show, to resid_out (pc.outs.x), and, limited to the G-buffer class bands and the whole-picture source of the plan, into
+// the T&C image tc_io (pc.outs.y) by the larger of the value already there (pc.flags.z: it holds this frame's mask) and
+// the residual times the source's level.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D color_tex;   // the light target, linear HDR
+layout(binding = 1) uniform sampler2D mv_tex;      // final motion vectors, render pixels, jitter excluded
+layout(binding = 2) uniform sampler2D ids_tex;     // the G-buffer's target 0 (the class in green), read when pc.flags.y is 1
+layout(binding = 3, r16f) uniform readonly image2D hist_prev;
+layout(binding = 4, r16f) uniform writeonly image2D hist_cur;
+layout(binding = 5, r8) uniform image2D tc_io;
+layout(binding = 6, r8) uniform writeonly image2D resid_out;
+layout(push_constant) uniform P {
+    vec2 size;       // render size in pixels
+    vec2 jit;        // this frame's jitter, pixels
+    vec2 jit_prev;   // the previous frame's jitter, pixels
+    vec2 tune;       // x: residual below which a pixel is stable (0..1), y: motion-vector jump that marks an edge, pixels
+    vec4 flags;      // x: 1 when hist_prev holds the previous frame, y: 1 when ids_tex holds this frame's classes,
+                     // z: 1 when tc_io already holds this frame's T&C mask
+    vec4 outs;       // x: 1 writes resid_out, y: 1 writes tc_io
+    vec4 cls[2];     // class bands: x, y green band (0..255), z level of the residual, w 1 when the source is on
+    vec4 all;        // x: level of the whole-picture source, 0: off
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.size);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    float lc = dot(texelFetch(color_tex, p, 0).rgb, vec3(0.2126, 0.7152, 0.0722));
+    imageStore(hist_cur, p, vec4(lc));
+    float res = 0.0;
+    if (pc.flags.x > 0.5) {
+        vec2 mv = texelFetch(mv_tex, p, 0).rg;
+        vec2 wp = vec2(p) + 0.5 - pc.jit + mv + pc.jit_prev;   // where the surface sat in last frame's image
+        ivec2 ip = ivec2(floor(wp));
+        bool ok = ip.x >= 1 && ip.y >= 1 && ip.x < sz.x - 1 && ip.y < sz.y - 1;
+        if (ok && pc.tune.y > 0.0) {
+            ivec2 top = sz - ivec2(1);
+            float jump = 0.0;
+            jump = max(jump, length(texelFetch(mv_tex, clamp(p + ivec2(2, 0), ivec2(0), top), 0).rg - mv));
+            jump = max(jump, length(texelFetch(mv_tex, clamp(p - ivec2(2, 0), ivec2(0), top), 0).rg - mv));
+            jump = max(jump, length(texelFetch(mv_tex, clamp(p + ivec2(0, 2), ivec2(0), top), 0).rg - mv));
+            jump = max(jump, length(texelFetch(mv_tex, clamp(p - ivec2(0, 2), ivec2(0), top), 0).rg - mv));
+            ok = jump <= pc.tune.y;
+        }
+        if (ok) {
+            float lo = 1e30, up = -1e30;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    float v = imageLoad(hist_prev, ip + ivec2(dx, dy)).r;
+                    lo = min(lo, v);
+                    up = max(up, v);
+                }
+            float d = max(max(lo - lc, lc - up), 0.0);
+            float rel = d / (max(lc, up) + 0.02);
+            res = clamp((rel - pc.tune.x) / max(1.0 - pc.tune.x, 1e-3), 0.0, 1.0);
+        }
+    }
+    if (pc.outs.x > 0.5) imageStore(resid_out, p, vec4(res));
+    if (pc.outs.y > 0.5) {
+        float v = res * pc.all.x;
+        if (pc.flags.y > 0.5) {
+            int gc = int(texelFetch(ids_tex, p, 0).g * 255.0 + 0.5);
+            for (int i = 0; i < 2; i++)
+                if (pc.cls[i].w > 0.5 && gc >= int(pc.cls[i].x) && gc <= int(pc.cls[i].y)) v = max(v, res * pc.cls[i].z);
+        }
+        float old = pc.flags.z > 0.5 ? imageLoad(tc_io, p).r : 0.0;
+        imageStore(tc_io, p, vec4(max(old, v)));
+    }
+}

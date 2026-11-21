@@ -846,6 +846,10 @@ static void rows_fsr_masks(void) {
         opt_toggle(s->key, s->label, s->desc);
         if (s->level_key) opt_slider(s->level_key, s->level_label, 0, 100, s->level_desc, 5, "%.0f %%");
     }
+    if (fsrmask_diag(0)) {   // test aids of the methods, one switch each
+        opt_group(UI_MENU_FSRM_DIAG_GROUP);
+        for (int i = 0; const FsrMaskDiag *d = fsrmask_diag(i); i++) opt_toggle(d->key, d->label, d->desc);
+    }
 }
 
 // TODO(debug-view): the Debug section of the Video tab and its labels (dlaa_debug.h); remove with the rest after the tests.

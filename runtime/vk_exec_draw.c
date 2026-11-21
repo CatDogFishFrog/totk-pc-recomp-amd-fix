@@ -30,6 +30,7 @@
 #include "vk_exec.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "fsr_mask_group.h"
 #include "fsr_mask.h"
 #include "memx.h"
 
@@ -4216,7 +4217,7 @@ static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
     if (os->feedback) { AL.feedback++; return; }
     int bclass = alpha_blend_class(&os->blend[0]);
     if (bclass < 0) { AL.no_factor++; return; }
-    unsigned dests = vk_dlaa_alpha_dests(bclass);
+    unsigned dests = vk_dlaa_alpha_dests(bclass) | vk_dlaa_group_dests(os->vs, os->fs);   // the blend kind's sources and the draw groups
     if (a->type != FSRM_DRAW_ORDINARY) dests &= vk_dlaa_draw_dests(a->type);   // a type is taken where its source says so
     if (!dests) { AL.kind_off++; return; }   // no mask takes this blend kind (and type): the menu's FSR mask sources
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -4278,15 +4279,42 @@ static void alpha_draw_(VkExec *ex, const AlphaDraw *a) {
 
 // Called for every draw into a blend-enabled target 0 (the caller has checked that cheaply); what is not for the mask
 // returns at once. A draw of a type taken on request (a->type) is only looked at when a source of that type is on.
+// The verdict of alpha_draw_ for the draw journal (fsr_mask_group.c), read off the counters it moved.
+static FsrGroupVerdict alpha_verdict(const typeof(AL) *was) {
+    if (AL.listed != was->listed) return FSRG_LISTED;
+    if (AL.no_test != was->no_test) return FSRG_NO_TEST;
+    if (AL.writes_depth != was->writes_depth) return FSRG_WRITES_DEPTH;
+    if (AL.feedback != was->feedback) return FSRG_FEEDBACK;
+    if (AL.no_factor != was->no_factor) return FSRG_NO_FACTOR;
+    if (AL.kind_off != was->kind_off) return FSRG_KIND_OFF;
+    if (AL.storage != was->storage) return FSRG_STORAGE;
+    if (AL.building != was->building) return FSRG_BUILDING;
+    return FSRG_OTHER;
+}
+
 static void alpha_draw(VkExec *ex, const AlphaDraw *a) {
     VkExecDraw *D = ex->draw;
     if (MO.failed || !D->B.st_valid || !vk_dlaa_reactive_alpha(ex)) return;
     if (ex->chunked) plat_mutex_lock(&mo_lock);
+    int journal = fsrgroup_journal_on();
+    typeof(AL) was;
+    if (journal) was = AL;
     if (a->type == FSRM_DRAW_ORDINARY) {
         alpha_draw_(ex, a);
     } else {
         AL.type_seen[a->type]++;
         if (vk_dlaa_draw_dests(a->type)) alpha_draw_(ex, a);
+    }
+    if (journal && D->B.st.fs) {   // the journal: this draw's signature, state and verdict
+        const VkPipeState *os = &D->B.st;
+        FsrGroupDraw gd = {.blend_class = alpha_blend_class(&os->blend[0]), .src_rgb = (int)os->blend[0].src_rgb,
+                           .dst_rgb = (int)os->blend[0].dst_rgb, .eq_rgb = (int)os->blend[0].eq_rgb,
+                           .depth_test = os->ds.dt, .depth_write = os->ds.dw, .color_fmt = os->color_fmt[0],
+                           .draw_type = a->type};
+        unsigned got = (AL.per_dest[FSRM_REACTIVE] != was.per_dest[FSRM_REACTIVE] ? FSRM_DEST_REACTIVE : 0u) |
+                       (AL.per_dest[FSRM_TC] != was.per_dest[FSRM_TC] ? FSRM_DEST_TC : 0u);
+        fsrgroup_note(os->vs, os->fs, &gd, a->type != FSRM_DRAW_ORDINARY && !vk_dlaa_draw_dests(a->type) ? FSRG_KIND_OFF : alpha_verdict(&was),
+                      got, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
     }
     if (ex->chunked) plat_mutex_unlock(&mo_lock);
 }

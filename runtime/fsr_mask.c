@@ -7,6 +7,8 @@
 
 #include "cfg.h"
 #include "fsr_mask.h"
+#include "fsr_mask_group.h"
+#include "fsr_mask_resid.h"
 
 // The bands of the G-buffer's green channel (0..255) that select a class. Measured on single frames: Link 253, other
 // characters and creatures 125, held items 160, foliage 32, terrain 0 (dlaa_mv.comp, docs/dlaa.md). The three character
@@ -58,8 +60,62 @@ static const FsrMaskSource SRC[] = {
 #undef D
 #define NSRC ((int)(sizeof SRC / sizeof SRC[0]))
 
-int fsrmask_source_count(void) { return NSRC; }
-const FsrMaskSource *fsrmask_source(int i) { return i >= 0 && i < NSRC ? &SRC[i] : NULL; }
+// The methods with a file of their own (one provider each): their sources and diagnostic switches join the table above in
+// the menu. A new such method is one line here.
+static const struct {
+    int (*sources)(void);
+    const FsrMaskSource *(*source)(int);
+    int (*diags)(void);
+    const FsrMaskDiag *(*diag)(int);
+} PROVIDERS[] = {
+    {fsrgroup_source_count, fsrgroup_source, fsrgroup_diag_count, fsrgroup_diag},
+    {fsrresid_source_count, fsrresid_source, fsrresid_diag_count, fsrresid_diag},
+};
+#define NPROV ((int)(sizeof PROVIDERS / sizeof PROVIDERS[0]))
+
+int fsrmask_source_count(void) {
+    int n = NSRC;
+    for (int p = 0; p < NPROV; p++) n += PROVIDERS[p].sources();
+    return n;
+}
+
+// Target-major: every Reactive source (the table's first, then each provider's), then every T&C source, so that the
+// menu's two headings stand once each whichever file a source comes from.
+const FsrMaskSource *fsrmask_source(int i) {
+    if (i < 0) return NULL;
+    for (int t = 0; t < FSRM_TARGETS; t++) {
+        for (int k = 0; k < NSRC; k++)
+            if (SRC[k].target == (FsrMaskTarget)t && i-- == 0) return &SRC[k];
+        for (int p = 0; p < NPROV; p++)
+            for (int k = 0, n = PROVIDERS[p].sources(); k < n; k++) {
+                const FsrMaskSource *s = PROVIDERS[p].source(k);
+                if (s->target == (FsrMaskTarget)t && i-- == 0) return s;
+            }
+    }
+    return NULL;
+}
+
+int fsrmask_diag_count(void) {
+    int n = 0;
+    for (int p = 0; p < NPROV; p++) n += PROVIDERS[p].diags();
+    return n;
+}
+
+const FsrMaskDiag *fsrmask_diag(int i) {
+    if (i < 0) return NULL;
+    for (int p = 0; p < NPROV; p++) {
+        int n = PROVIDERS[p].diags();
+        if (i < n) return PROVIDERS[p].diag(i);
+        i -= n;
+    }
+    return NULL;
+}
+
+int fsrmask_class_band(FsrMaskClass c, int *lo, int *hi) {
+    if ((unsigned)c >= FSRM_CLASSES) return 0;
+    *lo = BANDS[c].lo, *hi = BANDS[c].hi;
+    return 1;
+}
 
 static unsigned dest_bit(FsrMaskTarget t) { return t == FSRM_TC ? FSRM_DEST_TC : FSRM_DEST_REACTIVE; }
 
@@ -69,6 +125,7 @@ static int alpha_switched_off(void) {
     const char *v = cfg_get("TOTK_FSR_ALPHA");
     return v && !strcmp(v, "0");
 }
+int fsrmask_alpha_off(void) { return alpha_switched_off(); }
 
 static float level_of(const FsrMaskSource *s, float char_level) {
     if (s->method == FSRM_GBUFFER_CLASS && s->what < FSRM_CHARACTER_CLASSES) return char_level;   // Character trails
@@ -114,6 +171,7 @@ void fsrmask_plan(FsrMaskPlan *p, int fsr, float char_level, int take_reactive, 
     }
     for (int i = 0; i < FSRM_CHARACTER_CLASSES; i++)
         if (p->cls[i].reactive > 0) p->footprint = char_level;   // where an enabled character class just was
+    p->alpha_dests |= fsrgroup_plan_dests(take_reactive, take_tc);   // draw groups (fsr_mask_group.c) are alpha replay too
 }
 
 // The replay's destinations per blend kind and per draw type, from the settings. The replay asks for every blend draw on
