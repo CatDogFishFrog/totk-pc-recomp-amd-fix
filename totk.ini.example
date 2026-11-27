@@ -426,6 +426,40 @@
 # fsr_resid_edge = 1
 # fsr_resid_class_lo = 0
 # fsr_resid_class_hi = 0
+# Semantic replay (method 8; experimental, all off, test one at a time): the draws whose shader hashes are on a group's list,
+# blended or not, are recorded a second time as binary coverage into images of their own and written into the mask at the
+# source's strength. Five groups, each with a Reactive and a T&C source and one list for both. A list is hex shader hashes
+# as fs, vs:fs, *:fs or vs:* (the values of TOTK_DUMP's passes.txt), separated by commas or spaces; empty means the group
+# takes nothing. fsr_sem_view shows the binary union of every listed group in the T&C tile of the menu's Debug view and gives
+# FSR nothing; fsr_sem_log logs the signature of every draw into the light target once, to find hashes. The strengths are
+# percent (Reactive at most 90).
+# fsr_mask_r_sem_water = 0
+# fsr_mask_r_sem_water_level = 50
+# fsr_mask_r_sem_screen = 0
+# fsr_mask_r_sem_screen_level = 50
+# fsr_mask_r_sem_panel = 0
+# fsr_mask_r_sem_panel_level = 50
+# fsr_mask_r_sem_glass = 0
+# fsr_mask_r_sem_glass_level = 50
+# fsr_mask_r_sem_reflect = 0
+# fsr_mask_r_sem_reflect_level = 50
+# fsr_mask_tc_sem_water = 0
+# fsr_mask_tc_sem_water_level = 100
+# fsr_mask_tc_sem_screen = 0
+# fsr_mask_tc_sem_screen_level = 100
+# fsr_mask_tc_sem_panel = 0
+# fsr_mask_tc_sem_panel_level = 100
+# fsr_mask_tc_sem_glass = 0
+# fsr_mask_tc_sem_glass_level = 100
+# fsr_mask_tc_sem_reflect = 0
+# fsr_mask_tc_sem_reflect_level = 100
+# fsr_sem_water_shaders =
+# fsr_sem_screen_shaders =
+# fsr_sem_panel_shaders =
+# fsr_sem_glass_shaders =
+# fsr_sem_reflect_shaders =
+# fsr_sem_view = 0
+# fsr_sem_log = 0
 # NVIDIA Reflex Low Latency (NVIDIA GPUs supporting VK_NV_low_latency2): off, on, or boost.
 # Reduces system input latency; boost keeps GPU clocks high in CPU-bound scenes. Read at start.
 # reflex = off

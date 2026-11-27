@@ -32,6 +32,7 @@
 #include "vk_dlaa.h"
 #include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
+#include "fsr_mask_sem.h"
 #include "fsr_mask.h"
 #include "memx.h"
 
@@ -3511,12 +3512,14 @@ typedef struct {
     uint8_t kind, indexed;       // MO_MOTION or MO_ALPHA; 0: vkCmdDraw
     uint8_t dests;               // MO_ALPHA, MO_LIGHT: the masks it goes into (FSRM_DEST_* bits)
     uint8_t indirect;            // MO_ALPHA: drawn with vkCmdDrawIndexedIndirect (indexed is 1 too), arguments at ind/ind_off
+    uint16_t sem;                // MO_SEM: the coverage images it goes into (FSRSEM_BIT_* bits)
     VkBuffer ind;
     VkDeviceSize ind_off;
 } MoDraw;
-enum { MO_MOTION, MO_ALPHA, MO_LIGHT, MO_FLOW };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute;
+enum { MO_MOTION, MO_ALPHA, MO_LIGHT, MO_FLOW, MO_SEM };   // MO_ALPHA: the mask images' alpha draws (alpha_draw_), recorded by vk_alphaobj_execute;
                                           // MO_LIGHT: the additive light draws (light_draw_), recorded by vk_lightobj_execute;
                                           // MO_FLOW: the data-flow draws (flow_draw), into the alpha images by vk_alphaobj_execute
+                                          // MO_SEM: the semantic draws (sem_draw), into the images of fsr_mask_sem.c by vk_semobj_execute
 typedef struct { VkBuffer b[17]; VkDeviceSize o[17], sz[17], str[17]; } MoVb;
 static struct {
     uint64_t frame, fence;       // the frame and submission the list belongs to
@@ -4213,6 +4216,9 @@ static struct {
     uint64_t light_ran, light_ran_draws;
     uint64_t flow_seen, flow_class[FSRF_CLASSES], flow_listed, flow_off, flow_no_test, flow_feedback, flow_type, flow_building,
         flow_storage;   // data flow (method 7): draws into the scene targets looked at; by class; recorded; not recorded, by cause
+    uint64_t sem_seen, sem_listed, sem_unlisted, sem_off, sem_type, sem_no_test, sem_feedback, sem_building, sem_storage,
+        sem_other;      // semantic replay (method 8): draws into the scene targets looked at; recorded; not recorded, by cause
+    uint64_t sem_ran, sem_ran_draws;
 } AL;
 
 // The blend kind of a draw whose alpha is its coverage (FSRM_ALPHA_BLEND: destination factor ONE_MINUS_SRC_ALPHA;
@@ -4230,8 +4236,10 @@ static int alpha_blend_class(const blend_st *b) {
 // 1 when the draw was listed; a draw whose pipeline is still being built or that has storage resources is counted, not listed.
 static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp, int kind, unsigned dests) {
     const VkExecTarget *z = &ex->depth;
-    uint64_t *building = kind == MO_ALPHA ? &AL.building : kind == MO_FLOW ? &AL.flow_building : &AL.light_building;
-    uint64_t *storage = kind == MO_ALPHA ? &AL.storage : kind == MO_FLOW ? &AL.flow_storage : &AL.light_storage;
+    uint64_t *building = kind == MO_ALPHA ? &AL.building : kind == MO_FLOW ? &AL.flow_building : kind == MO_SEM ? &AL.sem_building
+                                                                                                  : &AL.light_building;
+    uint64_t *storage = kind == MO_ALPHA ? &AL.storage : kind == MO_FLOW ? &AL.flow_storage : kind == MO_SEM ? &AL.sem_storage
+                                                                                                : &AL.light_storage;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != z->format) mo_begin(ex, frame);
     VkPipeState ms = *msp;
@@ -4261,6 +4269,7 @@ static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp,
     mo_ovr_on = 0;   // the draw's own descriptors
     if (!mo_desc(ex, info, q)) { (*storage)++; return 0; }
     q->kind = (uint8_t)kind, q->indexed = (uint8_t)a->indexed, q->first = a->first, q->cam = 0, q->dests = (uint8_t)dests;
+    q->sem = 0;
     q->indirect = a->type == FSRM_DRAW_INDIRECT, q->ind = a->ind, q->ind_off = a->ind_off;
     q->pipe = pipe, q->info = info;
     if (!MQ.nst || memcmp(&MQ.st[MQ.nst - 1], &ms, sizeof ms)) {
@@ -4277,6 +4286,10 @@ static int replay_record(VkExec *ex, const AlphaDraw *a, const VkPipeState *msp,
     MQ.n++;
     if (kind == MO_FLOW) {
         AL.flow_listed++;
+        return 1;
+    }
+    if (kind == MO_SEM) {
+        AL.sem_listed++;
         return 1;
     }
     if (kind == MO_LIGHT) {
@@ -4529,11 +4542,71 @@ static void flow_draw(VkExec *ex, const AlphaDraw *a) {
     }
 }
 
-// The mask replays of one draw call: the alpha, additive light and draw-group replays (blended draws only) and the data-flow
-// replay (every draw into the scene targets).
+// ---- semantic replay (method 8, fsr_mask_sem.h)
+// A draw call into the armed scene targets whose shaders a group's list names (fsrsem_dests), blended or not: listed a second
+// time with the game's shaders, descriptors, jittered viewport and depth test into an R8 target, with a blend that writes zero
+// where the draw covers a pixel (the images are cleared to 1 and the merge pass reads 1 - value, so the coverage is binary).
+// The draw may go into several images (the layer of each group that lists it, for each mask whose source is on, and the
+// diagnostic view); it is recorded once and vk_semobj_execute draws it into each. A draw that wrote depth is tested with the
+// inclusive comparison, because the replay runs against the scene depth that holds the draw's own values. Not taken: a draw
+// without a depth test (a full-screen composite would mark the whole picture), with feedback, of a draw type the other replays
+// take on request, with storage resources (mo_desc), or whose pipeline is still building.
+static void sem_draw(VkExec *ex, const AlphaDraw *a) {
+    VkExecDraw *D = ex->draw;
+    unsigned takes = 0;
+    if (MO.failed || !D->B.st_valid || !vk_dlaa_sem_scene(ex, &takes)) return;
+    const VkPipeState *os = &D->B.st;
+    if (!os->fs) return;
+    if (ex->chunked) plat_mutex_lock(&mo_lock);
+    const VkExecTarget *z = &ex->depth;
+    unsigned groups = 0, bits = vk_dlaa_sem_dests(os->vs, os->fs, &groups);
+    int journal = fsrsem_journal_on();
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    FsrSemVerdict v = FSRS_V_RECORDED;
+    uint64_t *cnt = NULL;
+    AL.sem_seen++;
+    if (os->samples > 1 || os->raster_discard || z->format != VK_FORMAT_D32_SFLOAT) v = FSRS_V_OTHER, cnt = &AL.sem_other;
+    else if (!groups) v = FSRS_V_UNLISTED, cnt = &AL.sem_unlisted;
+    else if (!bits) v = FSRS_V_NO_SOURCE, cnt = &AL.sem_off;
+    else if (a->type != FSRM_DRAW_ORDINARY) v = FSRS_V_TYPE, cnt = &AL.sem_type;
+    else if (!os->ds.dt) v = FSRS_V_NO_TEST, cnt = &AL.sem_no_test;
+    else if (os->feedback) v = FSRS_V_FEEDBACK, cnt = &AL.sem_feedback;
+    if (cnt) (*cnt)++;
+    if (v == FSRS_V_RECORDED) {
+        VkPipeState ms = *os;
+        memset(ms.color_fmt, 0, sizeof ms.color_fmt);
+        ms.color_fmt[0] = NVN_FORMAT_R8;
+        ms.feedback = 0, ms.ms.a2c = 0;
+        ms.color.blend_en = 1, ms.color.logic_op = 0;   // target 0 only
+        ms.blend[0] = (blend_st){.target = 0, .src_rgb = NVN_BLEND_FUNC_ZERO, .dst_rgb = NVN_BLEND_FUNC_ZERO,
+                                 .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD,
+                                 .eq_a = NVN_BLEND_EQUATION_ADD};
+        ms.chmask.mask = 0x1;   // red of target 0
+        if (os->ds.dw) {        // the replay tests against the depth this draw wrote: the comparison must pass at equality
+            if (os->ds.df == NVN_COMPARE_FUNC_LESS) ms.ds.df = NVN_COMPARE_FUNC_LEQUAL;
+            else if (os->ds.df == NVN_COMPARE_FUNC_GREATER) ms.ds.df = NVN_COMPARE_FUNC_GEQUAL;
+        }
+        ms.ds.dw = 0, ms.ds.st = 0;
+        uint64_t was_building = AL.sem_building;
+        if (replay_record(ex, a, &ms, MO_SEM, 0)) MQ.d[MQ.n - 1].sem = (uint16_t)bits;
+        else v = AL.sem_building != was_building ? FSRS_V_BUILDING : FSRS_V_STORAGE;
+    }
+    if (journal) {
+        FsrSemDraw gd = {.blend = os->color.blend_en & 1, .src_rgb = (int)os->blend[0].src_rgb, .dst_rgb = (int)os->blend[0].dst_rgb,
+                         .eq_rgb = (int)os->blend[0].eq_rgb, .depth_test = os->ds.dt, .depth_write = os->ds.dw,
+                         .color_fmt = os->color_fmt[0], .draw_type = a->type};
+        fsrsem_note(fsrgroup_shader_hash(os->vs), fsrgroup_shader_hash(os->fs), groups, &gd, v, v == FSRS_V_RECORDED ? bits : 0u,
+                    frame);
+    }
+    if (ex->chunked) plat_mutex_unlock(&mo_lock);
+}
+
+// The mask replays of one draw call: the alpha, additive light and draw-group replays (blended draws only), the data-flow
+// replay and the semantic replay (every draw into the scene targets).
 static void mask_draws(VkExec *ex, const AlphaDraw *a) {
     if (ex->draw->B.st.color.blend_en & 1) alpha_draw(ex, a);
     flow_draw(ex, a);
+    sem_draw(ex, a);
 }
 
 // The draws of one kind taken out of the list into *out (a buffer of the caller's, grown here); the other kinds stay for the
@@ -4627,6 +4700,52 @@ unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[FSRM_TARGETS],
         mask_pass(ex, target[t], depth, w, h, sel, ns);
         AL.ran++, AL.ran_draws += (uint64_t)ns;
         got |= t == FSRM_TC ? FSRM_DEST_TC : FSRM_DEST_REACTIVE;
+    }
+    if (!got) return 0;
+    vk_exec_draw_new_cb(ex);
+    ex->dirty = VK_EXEC_DIRTY_ALL;
+    return got;
+}
+
+// The list's semantic draws (sem_draw), each recorded into every coverage image it goes into (t: the views of the layers of
+// the Reactive and T&C images and of the diagnostic view image, cleared to 1 by fsrsem_prepare; a NULL view is an image the
+// frame has no use for) over the scene depth. Returns the FSRSEM_BIT_* bits of the images that got draws. The other kinds stay
+// in the list; the semantic draws are always taken out of it, so that the motion pass never draws them.
+unsigned vk_semobj_execute(VkExec *ex, const FsrSemTargets *t, VkImageView depth, VkFormat depth_fmt, uint32_t w, uint32_t h) {
+    static uint64_t frames;
+    if (++frames % 600 == 0 && AL.sem_seen)
+        rt_log("vk_exec: semantic mask draws, in %llu frames: %llu draws into the scene targets looked at; %llu recorded; not "
+               "recorded: %llu no group lists them, %llu listed but no source takes them, %llu of a draw type other than ordinary, "
+               "%llu without depth test, %llu with feedback, %llu waiting for a pipeline, %llu with storage resources, %llu "
+               "other (no state, MSAA, depth format); %llu passes, %.1f draws a pass", (unsigned long long)frames,
+               (unsigned long long)AL.sem_seen, (unsigned long long)AL.sem_listed, (unsigned long long)AL.sem_unlisted,
+               (unsigned long long)AL.sem_off, (unsigned long long)AL.sem_type, (unsigned long long)AL.sem_no_test,
+               (unsigned long long)AL.sem_feedback, (unsigned long long)AL.sem_building, (unsigned long long)AL.sem_storage,
+               (unsigned long long)AL.sem_other, (unsigned long long)AL.sem_ran,
+               AL.sem_ran ? (double)AL.sem_ran_draws / (double)AL.sem_ran : 0.0);
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (!MQ.n || MQ.frame != frame || MQ.fence != ex->fence || MQ.depth_fmt != depth_fmt) return 0;
+    static MoDraw *sb;
+    static int sbcap;
+    int ns = mo_take(MO_SEM, &sb, &sbcap);
+    if (!ns) return 0;
+    static MoDraw *sel;
+    static int selcap;
+    unsigned got = 0;
+    for (unsigned bit = 0; bit < 2 * FSRS_GROUPS + 1; bit++) {
+        VkImageView target = bit < FSRS_GROUPS ? t->layer[FSRM_REACTIVE][bit]
+                             : bit < 2 * FSRS_GROUPS ? t->layer[FSRM_TC][bit - FSRS_GROUPS] : t->view;
+        if (!target) continue;
+        int n = 0;
+        for (int i = 0; i < ns; i++) n += (sb[i].sem >> bit & 1u) != 0;
+        if (!n) continue;
+        sel = mo_grow(sel, &selcap, n, sizeof *sel);
+        n = 0;
+        for (int i = 0; i < ns; i++)
+            if (sb[i].sem >> bit & 1u) sel[n++] = sb[i];
+        mask_pass(ex, target, depth, w, h, sel, n);
+        AL.sem_ran++, AL.sem_ran_draws += (uint64_t)n;
+        got |= 1u << bit;
     }
     if (!got) return 0;
     vk_exec_draw_new_cb(ex);

@@ -34,6 +34,7 @@
 #include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
 #include "fsr_mask_resid.h"
+#include "fsr_mask_sem.h"
 #include "dlaa_mv_spv.h"
 #include "dlaa_view_spv.h"   // TODO(debug-view): made by tools/build_shaders.py from shaders/dlaa_view.comp
 
@@ -802,6 +803,15 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         light_used = vk_lightobj_execute(ex, e->light_view, zv, D.depth.format, w, h);
         full_barrier(cb);
     }
+    // The semantic draws of method 8 (vk_exec_draw.c sem_draw) into the images of fsr_mask_sem.c, cleared to 1, over the scene
+    // depth; evaluate merges them into the mask images (fsrsem_run). The call is made whether or not an image was prepared:
+    // it takes the semantic draws out of the list, which the motion pass below would otherwise draw as motion.
+    FsrSemTargets semt;
+    if (fsr_backend() && fsrsem_prepare(cb, w, h, reactive_wanted(), tc_wanted(), &semt)) full_barrier(cb);
+    else memset(&semt, 0, sizeof semt);
+    unsigned sem_used = vk_semobj_execute(ex, &semt, zv, D.depth.format, w, h);
+    if (sem_used) full_barrier(cb);
+    fsrsem_executed(sem_used);
     VkDescriptorImageInfo ali = {D.mv_samp, e->alpha_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo tci = {VK_NULL_HANDLE, e->tc_view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo atci = {D.mv_samp, e->alpha_tc_view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1077,6 +1087,17 @@ unsigned vk_dlaa_light_dests(int kind, uint64_t fs_hash) { return fsrmask_light_
 // The masks the draw-group allowlists (fsr_mask_group.c) send a draw with these shaders to, for the masks the context takes.
 unsigned vk_dlaa_group_dests(const struct GfxShader *vs, const struct GfxShader *fs) {
     return fsrgroup_dests(vs, fs) & masks_wanted();
+}
+
+// The semantic replay (method 8, fsr_mask_sem.c): 1 for a draw into the armed scene targets while it has work to do.
+int vk_dlaa_sem_scene(const VkExec *ex, unsigned *takes) {
+    *takes = masks_wanted();
+    if (!fsr_backend() || !dl_active() || !D.armed || ended_at(ex) || !fsrsem_active(*takes)) return 0;
+    return ex->color[0].image && ex->color[0].image == D.color.image && ex->depth.image == D.depth.image;
+}
+
+unsigned vk_dlaa_sem_dests(const struct GfxShader *vs, const struct GfxShader *fs, unsigned *groups) {
+    return fsrsem_dests(vs, fs, masks_wanted(), groups);
 }
 
 // The masks the type sources of a draw type name (fsr_mask.h FSRM_DRAW_*), for the masks the context takes.
@@ -1801,7 +1822,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
                                          t->base_layer, 1, 0);
     struct Snap *mk = D.mv_samp && want_mask ? mask_pass(cb, cv, w, h) : NULL;
     // Method 6 (fsr_mask_resid.c): the temporal residual, after the final motion vectors; merged into the T&C image
-    VkImageView resid_map = VK_NULL_HANDLE;
+    VkImageView resid_map = VK_NULL_HANDLE, sem_map = VK_NULL_HANDLE;
+    if (fsr && mv_good) {   // Method 8 (fsr_mask_sem.c): the semantic coverage, merged into the mask images by the larger value
+        FsrSemFrame sf = {.cb = cb, .w = w, .h = h, .mask_view = e->mask_view, .tc_view = e->tc_view, .masks_in = masks};
+        masks |= fsrsem_run(&sf, &sem_map);
+    }
     if (fsr && mv_good) {
         const VkExecTarget *gi = &D.ids;
         int gi_ok = D.ids_ok && gi->image && gi->width == w && gi->height == h && !gi->is3d;
@@ -1864,8 +1889,8 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
                    "context takes reactive %s, T&C %s)",
                    masks & FSRM_DEST_REACTIVE ? "yes" : "not supplied", masks & FSRM_DEST_TC ? "yes" : "not supplied",
                    plan.classes_dests & FSRM_DEST_REACTIVE || plan.alpha_dests & FSRM_DEST_REACTIVE ||
-                           plan.light_dests & FSRM_DEST_REACTIVE ? "yes" : "none",
-                   plan.classes_dests & FSRM_DEST_TC || plan.alpha_dests & FSRM_DEST_TC ? "yes" : "none",
+                           plan.light_dests & FSRM_DEST_REACTIVE || plan.sem_dests & FSRM_DEST_REACTIVE ? "yes" : "none",
+                   plan.classes_dests & FSRM_DEST_TC || plan.alpha_dests & FSRM_DEST_TC || plan.sem_dests & FSRM_DEST_TC ? "yes" : "none",
                    vk_ffx_uses_reactive(fx) ? "yes" : "no", vk_ffx_uses_transparency(fx) ? "yes" : "no");
         }
         c0 = timed ? kern_now_ns() : 0;
@@ -1879,7 +1904,12 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
                 VkImageView rv = masks & FSRM_DEST_REACTIVE ? e->mask_view : VK_NULL_HANDLE;
                 if (!vk_ffx_uses_reactive(fx)) rv = VK_NULL_HANDLE;   // the context does not take it: not supplied
                 VkImageView tv = masks & FSRM_DEST_TC && vk_ffx_uses_transparency(fx) ? e->tc_view : VK_NULL_HANDLE;
-                if (resid_map) tv = resid_map;   // the residual map view (TOTK_FSR_RESID_VIEW): shown in the T&C tile, not given to FSR
+                if (sem_map) tv = sem_map;   // the coverage view of method 8 (TOTK_FSR_SEM_VIEW): shown in the T&C tile, not given to FSR
+                if (resid_map) {             // the two map views share the T&C tile: the residual map wins, and the log says so
+                    static int said;
+                    if (sem_map && !said) said = 1, rt_log("fsr: the residual map and the semantic coverage map are both on: the T&C tile shows the residual map");
+                    tv = resid_map;
+                }   // the residual map view (TOTK_FSR_RESID_VIEW): shown in the T&C tile, not given to FSR
                 debug_inputs(cb, e, cv, zv, rv, tv,
                              dbg_a ? dm : DLAA_DEBUG_INPUTS, dc, dv, la, na,
                              cn, cf, inv, inf);

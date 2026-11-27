@@ -29,6 +29,19 @@ const FsrMaskDiag *fsrgroup_diag(int i);
 // The SPIR-V hash of a shader as the dump writes it (0 for NULL). Any thread; computed once per shader.
 uint64_t fsrgroup_shader_hash(const GfxShader *s);
 
+// An allowlist of shader signatures, as the draw groups of this file and the semantic groups of fsr_mask_sem.c (method 8)
+// keep them. An entry is `fs`, `vs:fs`, `*:fs` or `vs:*` (hex hashes, `0x` optional); `*:*` would take every draw and is
+// refused.
+#define FSRG_LIST_MAX 64
+typedef struct { uint64_t vs, fs; int any_vs, any_fs; } FsrAllowEntry;
+typedef struct { FsrAllowEntry e[FSRG_LIST_MAX]; int n; } FsrAllowList;
+// Parses text (entries separated by commas, semicolons or blanks) into *l. An entry that is not a hash is logged, with who
+// (the log prefix, e.g. "fsr group") and key (the setting that holds the list), and left out; entries past FSRG_LIST_MAX
+// are ignored. Returns how many entries were kept (also l->n).
+int fsrgroup_list_parse(FsrAllowList *l, const char *who, const char *key, const char *text);
+// 1 when an entry of *l names a draw with these vertex and fragment shader hashes.
+int fsrgroup_list_match(const FsrAllowList *l, uint64_t vs, uint64_t fs);
+
 // The masks (FSRM_DEST_* bits) the allowlists send a draw with these shaders to; 0 for none, and always 0 with
 // TOTK_FSR_ALPHA=0. Any thread.
 unsigned fsrgroup_dests(const GfxShader *vs, const GfxShader *fs);

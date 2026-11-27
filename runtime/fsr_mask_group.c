@@ -68,9 +68,7 @@ uint64_t fsrgroup_shader_hash(const GfxShader *s) {
 }
 
 // ---- allowlists: "fs", "vs:fs", "*:fs", "vs:*"; hex, optional 0x; separated by commas, semicolons or blanks
-#define MAX_ENTRIES 64
-typedef struct { uint64_t vs, fs; int any_vs, any_fs; } Entry;
-static struct { Entry e[MAX_ENTRIES]; int n; } lists[FSRM_TARGETS];
+static FsrAllowList lists[FSRM_TARGETS];
 static struct { int on[FSRM_TARGETS]; unsigned version; int off; } cache = {.version = ~0u};
 
 static int parse_hex(const char *s, size_t n, uint64_t *out, int *any) {
@@ -87,15 +85,15 @@ static int parse_hex(const char *s, size_t n, uint64_t *out, int *any) {
     return 1;
 }
 
-static void parse_list(int t, const char *text) {
-    lists[t].n = 0;
+int fsrgroup_list_parse(FsrAllowList *l, const char *who, const char *key, const char *text) {
+    l->n = 0;
     for (const char *p = text ? text : ""; *p;) {
         while (*p == ',' || *p == ';' || isspace((unsigned char)*p)) p++;
         const char *b = p;
         while (*p && *p != ',' && *p != ';' && !isspace((unsigned char)*p)) p++;
-        if (p == b || lists[t].n >= MAX_ENTRIES) continue;
+        if (p == b || l->n >= FSRG_LIST_MAX) continue;
         const char *colon = memchr(b, ':', (size_t)(p - b));
-        Entry e = {0};
+        FsrAllowEntry e = {0};
         int ok;
         if (colon) {
             int a1 = 0, a2 = 0;
@@ -106,11 +104,22 @@ static void parse_list(int t, const char *text) {
             e.any_vs = 1;
             ok = parse_hex(b, (size_t)(p - b), &e.fs, &e.any_fs) && !e.any_fs;
         }
-        if (ok) lists[t].e[lists[t].n++] = e;
-        else rt_log("fsr group: allowlist entry \"%.*s\" of %s is not a hash, \"vs:fs\", \"*:fs\" or \"vs:*\": ignored",
-                    (int)(p - b), b, LIST_KEY[t]);
+        if (ok) l->e[l->n++] = e;
+        else rt_log("%s: allowlist entry \"%.*s\" of %s is not a hash, \"vs:fs\", \"*:fs\" or \"vs:*\": ignored", who,
+                    (int)(p - b), b, key);
     }
+    return l->n;
 }
+
+int fsrgroup_list_match(const FsrAllowList *l, uint64_t vs, uint64_t fs) {
+    for (int i = 0; i < l->n; i++) {
+        const FsrAllowEntry *e = &l->e[i];
+        if ((e->any_vs || e->vs == vs) && (e->any_fs || e->fs == fs)) return 1;
+    }
+    return 0;
+}
+
+static void parse_list(int t, const char *text) { fsrgroup_list_parse(&lists[t], "fsr group", LIST_KEY[t], text); }
 
 // Refreshes the parsed lists and switches when a setting changed. Caller holds the lock.
 static void refresh(void) {
@@ -126,13 +135,7 @@ static void refresh(void) {
            lists[0].n, cache.on[1] ? "on" : "off", lists[1].n);
 }
 
-static int listed(int t, uint64_t vs, uint64_t fs) {
-    for (int i = 0; i < lists[t].n; i++) {
-        const Entry *e = &lists[t].e[i];
-        if ((e->any_vs || e->vs == vs) && (e->any_fs || e->fs == fs)) return 1;
-    }
-    return 0;
-}
+static int listed(int t, uint64_t vs, uint64_t fs) { return fsrgroup_list_match(&lists[t], vs, fs); }
 
 unsigned fsrgroup_plan_dests(int take_reactive, int take_tc) {
     lk();

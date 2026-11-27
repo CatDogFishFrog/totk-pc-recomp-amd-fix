@@ -1,6 +1,7 @@
 // DLAA (vk_dlaa.c): NVIDIA DLSS at the scene's own size, behind TOTK_DLAA (totk.ini dlaa = 1).
 #pragma once
 #include "vk.h"
+#include "fsr_mask_sem.h"
 
 // The narrowest scene the DLSS pass and the motion passes recognise by its D32F depth: Ultra Performance at a 1080p
 // output renders 640 wide, smaller windows less.
@@ -68,6 +69,13 @@ struct FsrFlowScene;
 int vk_dlaa_flow_scene(const VkExec *ex, struct FsrFlowScene *sc);
 unsigned vk_dlaa_flow_dests(unsigned classes, uint64_t fs_hash);
 void vk_dlaa_flow_copy(const VkExec *ex, VkImage src, VkImage dst);
+// The semantic replay (method 8, fsr_mask_sem.h): vk_dlaa_sem_scene is 1 for a draw into the armed scene targets while some
+// group's source, the coverage view or the journal is on (the cheap gate; *takes gets the masks the FSR context takes, FSRM_DEST_*
+// bits); vk_dlaa_sem_dests says which coverage images (FSRSEM_BIT_*) a draw with these shaders is recorded into, *groups the
+// groups whose lists name it. mv_pass records the draws with vk_semobj_execute into the images fsrsem_prepare cleared.
+int vk_dlaa_sem_scene(const VkExec *ex, unsigned *takes);
+unsigned vk_dlaa_sem_dests(const struct GfxShader *vs, const struct GfxShader *fs, unsigned *groups);
+unsigned vk_semobj_execute(VkExec *ex, const FsrSemTargets *t, VkImageView depth, VkFormat depth_fmt, uint32_t w, uint32_t h);
 unsigned vk_alphaobj_execute(VkExec *ex, const VkImageView target[2], VkImageView depth, VkFormat depth_fmt, uint32_t w,
                              uint32_t h);
 // The additive light replay (method 4, fsr_mask.h FSRM_ADDITIVE_LIGHT): the additive draws are listed again during the

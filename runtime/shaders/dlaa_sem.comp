@@ -1,0 +1,48 @@
+#version 450
+// Method 8 of the FSR mask sources (runtime/fsr_mask_sem.c): merges the coverage of the semantic replay into FSR's mask
+// inputs. The replay (vk_exec_draw.c sem_draw) repeats the draws of named groups into R8 images cleared to 1, with a blend
+// that writes 0 wherever a draw covers a pixel, so 1 - value is the binary coverage. There is one image per mask with a
+// layer for each of the five groups (cov_r: Reactive, cov_tc: T&C; layer g is group g of fsr_mask_sem.h FsrSemGroup) and
+// one image, cov_view, for the diagnostic view.
+// A mask's value is the larger of what it already holds (when pc.use says the mask pass wrote it this frame; otherwise the
+// image holds last frame's and is not read) and, per group, the coverage times that group's strength (0: the group feeds
+// the mask nothing). map_out gets the binary union of cov_view when pc.map.x is set.
+// The number of groups, 5, is FSRS_GROUPS in fsr_mask_sem.h.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2DArray cov_r;
+layout(binding = 1) uniform sampler2DArray cov_tc;
+layout(binding = 2) uniform sampler2D cov_view;
+layout(binding = 3, r8) uniform image2D mask_io;
+layout(binding = 4, r8) uniform image2D tc_io;
+layout(binding = 5, r8) uniform writeonly image2D map_out;
+layout(push_constant) uniform P {
+    vec2 size;      // render size in pixels
+    vec2 unused;
+    vec4 use;       // x: 1 writes the Reactive image from cov_r, y: 1 reads the Reactive image first (merge);
+                    // z: 1 writes the T&C image from cov_tc, w: 1 reads the T&C image first
+    vec4 map;       // x: 1 writes map_out
+    vec4 lr[2];     // the Reactive strength of group 0..4 (lr[0].xyzw, lr[1].x)
+    vec4 lt[2];     // the T&C strength of group 0..4
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+    if (pc.use.x > 0.5) {
+        float v = pc.use.y > 0.5 ? imageLoad(mask_io, p).r : 0.0;
+        for (int g = 0; g < 5; g++) {
+            float level = pc.lr[g >> 2][g & 3];
+            if (level > 0.0) v = max(v, (1.0 - texelFetch(cov_r, ivec3(p, g), 0).r) * level);
+        }
+        imageStore(mask_io, p, vec4(v));
+    }
+    if (pc.use.z > 0.5) {
+        float v = pc.use.w > 0.5 ? imageLoad(tc_io, p).r : 0.0;
+        for (int g = 0; g < 5; g++) {
+            float level = pc.lt[g >> 2][g & 3];
+            if (level > 0.0) v = max(v, (1.0 - texelFetch(cov_tc, ivec3(p, g), 0).r) * level);
+        }
+        imageStore(tc_io, p, vec4(v));
+    }
+    if (pc.map.x > 0.5) imageStore(map_out, p, vec4(1.0 - texelFetch(cov_view, p, 0).r));
+}

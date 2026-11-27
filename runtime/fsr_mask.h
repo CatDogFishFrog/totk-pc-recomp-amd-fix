@@ -30,6 +30,10 @@
 //     that holds the scene as drawn so far (a copy of the light target or of the scene depth, or a colour target another
 //     pass drew this frame) are recorded a second time as binary coverage into the alpha replay's images. Three kinds of
 //     reader (refraction, screen-space reflection, other colour target) are three sources per mask.
+//   Semantic replay (fsr_mask_sem.c, method 8): the draws of named groups (water, screens, magic panels, glass and
+//     crystal, reflections), picked by shader hash lists the player keeps, whatever their blend state, are recorded a
+//     second time into images of their own (one per mask and group) as binary coverage; the pass of that file merges the
+//     coverage times each source's strength into the Reactive and T&C images. One source per group and mask.
 // Which pixels a source marks is a hypothesis to test in the Debug view of the Video tab, not a known property of the
 // game's materials: docs/dlaa.md, "What goes into each mask".
 #pragma once
@@ -49,6 +53,7 @@ typedef enum {
     FSRM_DRAW_GROUP,   // fsr_mask_group.c: allowlisted draw groups, by shader hash
     FSRM_RESIDUAL,     // fsr_mask_resid.c: temporal residual after reprojection
     FSRM_DATA_FLOW,    // fsr_mask_flow.c: draws that read the scene as drawn so far (reflection, refraction, composition)
+    FSRM_SEMANTIC,     // fsr_mask_sem.c: draws of a named group, by shader hash list, replayed into images of their own
 } FsrMaskMethod;
 
 // G-buffer classes. The first three are the characters (they share the Character trails strength and the previous-frame
@@ -124,6 +129,8 @@ const FsrMaskSource *fsrmask_source(int i);   // NULL past the last
 int fsrmask_diag_count(void);
 const FsrMaskDiag *fsrmask_diag(int i);   // NULL past the last
 
+// The most a source may give a mask (0.9 for Reactive, 1 for T&C), for the methods that scale their own coverage.
+float fsrmask_level_cap(FsrMaskTarget t);
 // The band of the G-buffer's green channel (0..255, inclusive) a class has, for the methods that read the classes
 // themselves (fsr_mask_resid.c). 0 for a class out of range.
 int fsrmask_class_band(FsrMaskClass c, int *lo, int *hi);
@@ -142,6 +149,7 @@ typedef struct {
     unsigned alpha_dests;      // union of the destinations the alpha replay's blend kinds feed (FSRM_DEST_*)
     unsigned classes_dests;    // destinations some class feeds: with a class source on, the pass needs the G-buffer
     unsigned light_dests;      // destinations the additive light replay feeds (FSRM_DEST_REACTIVE only, for now)
+    unsigned sem_dests;        // destinations the semantic replay (fsr_mask_sem.c) feeds; its pass runs after this one
     float light_level;         // the most the light replay puts into the Reactive mask
     float light_floor;         // the tone-mapped light (0..1) below which it gives nothing
 } FsrMaskPlan;

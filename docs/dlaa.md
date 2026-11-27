@@ -15,7 +15,8 @@ render resolution.
 | `runtime/vk_dlaa.c` | The DLAA/upscaling stage shared by DLSS and FSR: finds the scene's images, applies scene jitter, runs `evaluate`, and selects the Mipmap bias (`dlss_mode`). |
 | `runtime/vk_ffx.c`, `vk_ffx.h` | The FSR backend (Windows only): loads the AMD DLLs, creates the context, dispatches. |
 | `runtime/ffx_api_min.h` | Hand-copied descriptor layouts and constants of the FSR SDK 2.4.0 ffx-api (no SDK code is compiled in). |
-| `runtime/fsr_mask_group.c`, `runtime/fsr_mask_resid.c`, `runtime/shaders/dlaa_resid.comp` | Mask sources of Methods 5 and 6 (draw groups, temporal residual); the table and the `PROVIDERS` array of `fsr_mask.c` join them to the menu. |
+| `runtime/fsr_mask_group.c`, `runtime/fsr_mask_resid.c`, `runtime/shaders/dlaa_resid.comp` | Mask sources of Methods 5 and 6 (draw groups, temporal residual); the table and the `PROVIDERS` array of `fsr_mask.c` join them to the menu. The allowlist parser of `fsr_mask_group.c` is shared with Method 8. |
+| `runtime/fsr_mask_sem.c`, `runtime/shaders/dlaa_sem.comp` | Mask sources of Method 8 (the semantic replay of draws named by shader lists): the table of sources, the lists, the journal, the coverage images and the merge pass; the replay itself is `sem_draw` and `vk_semobj_execute` in `vk_exec_draw.c`. |
 | `runtime/fsr_mask_flow.c` | Mask sources of Method 7 (draws that read the scene as drawn so far, by data flow): the image tracker, the classes, the journal; the replay itself is `flow_draw` in `vk_exec_draw.c`. |
 | `runtime/resolution.c` | Output and nominal scene sizes (`res_sizes`), and the Mipmap bias formulas (`res_dlss_lod_bias`, `res_fsr_lod_bias`). |
 | `runtime/vk_device.c` | Enables the device extensions and features FSR needs; logs them (`fsr_feature_log`). |
@@ -74,10 +75,10 @@ no real source is left out and the log says so.
 Every way a pixel can enter a mask is a *source*: a row of the table in `runtime/fsr_mask.c`, with a setting of its own
 (`fsr_mask_*`, the "FSR mask sources" rows of the Video tab, listed in [settings.md](settings.md)). The enabled sources of
 a mask combine per pixel by the larger value. `fsrmask_plan` turns the settings into one frame's plan, `mv_pass` in
-`vk_dlaa.c` hands the plan to `dlaa_mv.comp` as push constants, and a mask nobody feeds is not written and not given to
+`vk_dlaa.c` hands the plan to `dlaa_mv.comp` as push constants (Method 8 has a merge pass of its own after it), and a mask nobody feeds is not written and not given to
 FSR. DLSS keeps its one bias mask: the three character classes at the Character trails strength, no other source.
 
-A new source is a table row and a catalog text (`UI_MENU_FSRM_*`); the menu builds its rows from the table. Which pixels
+A new source is a table row and a catalog text (`UI_MENU_FSRM_*`); the menu builds its rows from the table. Methods in their own files (5 to 8) bring their rows and diagnostic switches through the `PROVIDERS` array of `fsr_mask.c`. Which pixels
 a source marks is a hypothesis to check in the Debug view of the Video tab (the Reactive and T&C inputs views), not an
 established property of the game's materials.
 
@@ -269,7 +270,7 @@ instability and not a recogniser of materials. Without an area limit the T&C mas
 
 Not done: limiting the residual to a confirmed draw group or to the area of one pass. That needs a third coverage image
 beside the Reactive and T&C ones (the replay writes two now), and the T&C alpha image does not do, because it mixes a group
-with the blanket sources. Draws without a blend (a separate replay) and plain additive blends are not in the allowlist.
+with the blanket sources. Draws without a blend are not in the Method 5 allowlist; Method 8 takes them (a separate replay with images of its own), but it does not limit the residual either.
 
 The shader is new: `runtime/dlaa_resid_spv.h` is made by `python tools/build_shaders.py` (glslc and spirv-val needed), and
 `tools/build_game.py` refuses to build until it exists.
@@ -325,11 +326,73 @@ frame's ops across chunks is not known, the sources do nothing and the log says 
 tracker's logic (the sets and the classes) has a test that needs no game: `tests/fsr_mask_flow_check.py`. The replay itself
 has not been run against the game.
 
+### Method 8: semantic replay of chosen draws
+
+Methods 2 to 7 take draws by their blend state or by what they read. Method 8 takes the draws a player has *named*: five
+groups, each with a list of shader hashes, and a draw whose vertex and fragment shaders a list names is repeated whether it
+is opaque, alpha-tested or blended. The lists use the form of Method 5 (`fs`, `vs:fs`, `*:fs`, `vs:*`; hex, `0x` optional,
+`*:*` refused; parser `fsrgroup_list_parse` in `fsr_mask_group.c`, shared with Method 5) and the hashes are those of
+`TOTK_DUMP`'s `passes.txt`. The groups are names for the lists, not something the game states; the code is
+`runtime/fsr_mask_sem.c`.
+
+| Group | Meant for | List (`totk.ini`) | Reactive source | T&C source |
+| --- | --- | --- | --- | --- |
+| Water | water surfaces | `fsr_sem_water_shaders` | `fsr_mask_r_sem_water` | `fsr_mask_tc_sem_water` |
+| Screens | animated screens and holograms | `fsr_sem_screen_shaders` | `fsr_mask_r_sem_screen` | `fsr_mask_tc_sem_screen` |
+| Panels | magic panels, runes, animated panels | `fsr_sem_panel_shaders` | `fsr_mask_r_sem_panel` | `fsr_mask_tc_sem_panel` |
+| Glass | glass, crystal, ice, shields, barriers | `fsr_sem_glass_shaders` | `fsr_mask_r_sem_glass` | `fsr_mask_tc_sem_glass` |
+| Reflections | a shader found to draw reflections | `fsr_sem_reflect_shaders` | `fsr_mask_r_sem_reflect` | `fsr_mask_tc_sem_reflect` |
+
+Every source is off by default, has its own switch and its own strength (`..._level`, percent: default 50 for Reactive, at
+most 90; default 100 for T&C, which is the binary coverage), and combines with every other source of both masks by the larger
+value. The Reactive and T&C sources of a group are separate on purpose, so that the two can be measured one at a time before
+they are used together; the lists are one per group and serve both. An empty list takes nothing.
+
+How it works. `sem_draw` (`vk_exec_draw.c`) looks at every draw into the armed scene targets while a source, the coverage view
+or the journal is on. A draw named by a list is listed a second time with the game's shaders, descriptors, jittered viewport
+and depth test, without depth writes and without stencil, into an R8 target with a blend that writes 0 where the draw covers a
+pixel; the images are cleared to 1, so `1 - value` is binary coverage. A draw that wrote depth is replayed with the inclusive
+comparison (`LESS` to `LEQUAL`, `GREATER` to `GEQUAL`), as in Method 7. The draw is recorded once and `vk_semobj_execute` draws
+it into every image it goes into: per mask one image with a layer per group (a draw goes into the layer of each group that
+lists it, for each mask whose source is on) and one image for the coverage view. `fsr_mask_sem.c` owns the images (one set per
+render size) and clears them in `fsrsem_prepare`, called by `mv_pass` before the draws are executed. After the mask pass,
+`fsrsem_run` (`dlaa_sem.comp`) merges coverage times strength into `e->mask` and `e->tc` by the larger value; it reads the
+image's old value only when the mask pass wrote it this frame, and it runs before the residual pass, which merges into the T&C
+image the same way. The merge pass keeps nothing between frames. The sky is not left out: a list names what the player asked
+for.
+
+A mask the sources wrote is supplied to FSR only in a frame in which a draw of a group that feeds it was recorded; a mask with
+no recorded draw is not supplied that frame (the rule below). The log line `fsr semantic: pass state` says which masks were
+written, and `fsr: masks given` still says what FSR got.
+
+Taken: ordinary draws with a depth test and no feedback, a built pipeline and no storage resources. Not taken (counted by cause
+in `vk_exec: semantic mask draws`, every 600 frames): draws without a depth test (a full-screen composite would mark the whole
+picture), with feedback, line-loop, byte-index and indirect draws (Method 3's types are not extended to this replay), draws
+with storage resources, draws whose pipeline is still building, multisampled draws. A chunked replay (`replay_workers` above 0)
+records under the same lock as the alpha replay; unlike Method 7 the semantic replay needs no order of the frame's ops.
+
+Debug and journal. `fsr_sem_view` records the draws of every group that has a list, whatever its sources are set to, into the
+view image and draws their binary union in the T&C tile of the Debug view's inputs (pick the T&C mask view); nothing from it
+reaches FSR. It is the draw-only view a list is checked with before a source is turned on. If `fsr_resid_view` is on too, that
+tile shows the residual map and the log says so once. `fsr_sem_log` logs `fsr semantic: new signature ...` once for every
+distinct (vertex shader, fragment shader) of the draws into the scene targets, blended or not (blend state, depth state, target
+format, draw type, the groups that list it and the verdict), and every 600 frames a line per listed signature whose counts
+changed. This is how a hash is found that the blended draw journal (`fsr_draw_log`) never sees: opaque and alpha-tested draws.
+Suggested order: find candidates (`TOTK_DUMP`, `fsr_sem_log`), put them in one group's list, look at the coverage view, turn
+on one T&C source at 100 % with every other source off, compare against no mask, and only then try the group in Reactive or
+combine groups.
+
+Not established: that a hash pair identifies a material (a hash can join different materials or split into many variants, and
+it is of the translated SPIR-V); that a draw's coverage equals the visible area of its surface (instancing, stencil, later
+overdraw); and that any strength is right for any group (the defaults are starting values nobody measured). Binary coverage
+does not say how strong the mask should be. The shader is new: `runtime/dlaa_sem_spv.h` is made by `python tools/build_shaders.py`
+(glslc and spirv-val needed), and `tools/build_game.py` refuses to build until it exists.
+
 ### Not implemented
 
-No source recognises animated textures or reflections by name; Method 7 sorts draws by what they read, which is a hypothesis, not a recogniser. Additive light
+No source recognises animated textures or reflections by name; Method 7 sorts draws by what they read, which is a hypothesis, not a recogniser, and Method 8 takes only what a player has named. Additive light
 feeds only Reactive, not T&C. The residual can be limited by G-buffer class or left unrestricted, but not yet restricted
-to a confirmed draw group or pass area. Of the draw types, only the three described in Method 3 are replayed (Method 7 takes ordinary draws only).
+to a confirmed draw group or pass area. Of the draw types, only the three described in Method 3 are replayed (Methods 7 and 8 take ordinary draws only). Method 8 has no strength per pixel (its coverage is binary, times one strength per source), no source for the sky or for draws without a depth test, and nothing that finds hashes by itself.
 
 ## Rule: no stand-ins
 

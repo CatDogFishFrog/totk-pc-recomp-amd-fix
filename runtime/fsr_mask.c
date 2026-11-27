@@ -13,6 +13,7 @@
 #include "fsr_mask_flow.h"
 #include "fsr_mask_group.h"
 #include "fsr_mask_resid.h"
+#include "fsr_mask_sem.h"
 
 // The bands of the G-buffer's green channel (0..255) that select a class. Measured on single frames: Link 253, other
 // characters and creatures 125, held items 160, foliage 32, terrain 0 (dlaa_mv.comp, docs/dlaa.md). The three character
@@ -100,6 +101,7 @@ static const struct {
     {fsrgroup_source_count, fsrgroup_source, fsrgroup_diag_count, fsrgroup_diag},
     {fsrresid_source_count, fsrresid_source, fsrresid_diag_count, fsrresid_diag},
     {fsrflow_source_count, fsrflow_source, fsrflow_diag_count, fsrflow_diag},
+    {fsrsem_source_count, fsrsem_source, fsrsem_diag_count, fsrsem_diag},
 };
 #define NPROV ((int)(sizeof PROVIDERS / sizeof PROVIDERS[0]))
 
@@ -140,6 +142,8 @@ const FsrMaskDiag *fsrmask_diag(int i) {
     }
     return NULL;
 }
+
+float fsrmask_level_cap(FsrMaskTarget t) { return (unsigned)t < FSRM_TARGETS ? TOP[t] : 0.0f; }
 
 int fsrmask_class_band(FsrMaskClass c, int *lo, int *hi) {
     if ((unsigned)c >= FSRM_CLASSES) return 0;
@@ -216,6 +220,7 @@ void fsrmask_plan(FsrMaskPlan *p, int fsr, float char_level, int take_reactive, 
     p->alpha_dests |= fsrgroup_plan_dests(take_reactive, take_tc);   // draw groups (fsr_mask_group.c) are alpha replay too
     p->alpha_dests |= fsrflow_plan_dests(take_reactive, take_tc);    // so are the data-flow draws (fsr_mask_flow.c): their coverage
                                                                      // goes into the same R8 images, as binary coverage
+    p->sem_dests = fsrsem_plan_dests(take_reactive, take_tc);        // the semantic replay has images and a pass of its own
 }
 
 // The replay's destinations per blend kind and per draw type, from the settings. The replay asks for every blend draw on
